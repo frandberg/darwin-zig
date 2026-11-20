@@ -1,0 +1,54 @@
+name: CI
+on: [push, pull_request]
+
+# darwin-zig depends on apple-api-registry by path (../apple-api-registry), so
+# both repositories are checked out side by side.
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: darwin-zig
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/apple-api-registry
+          path: apple-api-registry
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Generator tests (no SDK needed)
+        working-directory: darwin-zig
+        run: zig build test
+      - name: Generate Foundation and AppKit
+        working-directory: darwin-zig
+        run: zig build gen
+      - name: Build the examples
+        working-directory: darwin-zig
+        run: zig build -Dframeworks=Foundation -Dframeworks=AppKit -Dframeworks=Metal install
+
+  # Pull requests must not change the generated bindings unless labeled.
+  golden:
+    if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'output-change')
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: darwin-zig
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base/darwin-zig
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/apple-api-registry
+          path: apple-api-registry
+      - run: ln -s ../apple-api-registry base/apple-api-registry
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Generate on the base and on this commit
+        run: |
+          base/darwin-zig/tools/golden.sh "$RUNNER_TEMP/base" Foundation AppKit Metal
+          darwin-zig/tools/golden.sh "$RUNNER_TEMP/head" Foundation AppKit Metal
+          diff -u "$RUNNER_TEMP/base/manifest.sha256" "$RUNNER_TEMP/head/manifest.sha256"

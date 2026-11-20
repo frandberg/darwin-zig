@@ -11,6 +11,8 @@
         "build.zig.zon",
         "generator",
         "overrides",
+        "test",
+        "tools",
         "src",
         "examples",
         "README.md",

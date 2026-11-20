@@ -58,7 +58,10 @@ In this repo:
 | `zig build gen` | Generates the bindings into `zig-out/darwin/` so you can read them |
 | `zig build run-window` | Runs `examples/window.zig` (AppKit window + delegate) |
 | `zig build run-metal` | Runs `examples/metal_compute.zig` (adds two arrays on the GPU and checks the result) |
-| `zig build test` | Unit tests for the naming rules |
+| `zig build test` | Naming unit tests, and bindings for apple-api-registry's fixture facts compared with `test/expected/fixture` and type-checked (no SDK needed) |
+| `zig build update-fixtures` | Regenerates `test/expected/fixture` after an intended output change |
+| `tools/golden.sh DIR Framework...` | Generates bindings and a SHA-256 manifest, to check that a change keeps the output identical |
+| `tools/sweep.sh DIR` | Generates and type-checks every framework in the SDK for arm64 and x86_64, and counts skipped declarations |
 
 ## How it works
 

@@ -112,7 +112,33 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "facts", .module = registry.module("facts") }},
         }),
     });
-    b.step("test", "Run generator unit tests").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Run the generator tests");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    // Generator tests that need no SDK: the registry's fixture facts must give
+    // the committed bindings in test/expected/fixture, and those must compile.
+    const fixture_gen = b.addRunArtifact(generator);
+    fixture_gen.addArg("--facts");
+    fixture_gen.addFileArg(registry.path("test/expected/Fixture.facts.json"));
+    fixture_gen.addArg("--output");
+    const fixture_out = fixture_gen.addOutputDirectoryArg("darwin");
+    const update = b.addUpdateSourceFiles();
+    for ([_][]const u8{ "darwin.zig", "fixture.zig" }) |f| {
+        const expected = b.fmt("test/expected/fixture/{s}", .{f});
+        const diff = b.addSystemCommand(&.{ "diff", "-u" });
+        diff.addFileArg(b.path(expected));
+        diff.addFileArg(fixture_out.path(b, f));
+        test_step.dependOn(&diff.step);
+        update.addCopyFileToSource(fixture_out.path(b, f), expected);
+    }
+    b.step("update-fixtures", "Regenerate test/expected from the registry's fixture facts").dependOn(&update.step);
+    const typecheck = b.addSystemCommand(&.{ b.graph.zig_exe, "test", "-fno-emit-bin", "--dep", "darwin" });
+    typecheck.addPrefixedFileArg("-Mroot=", b.path("tools/check_all.zig"));
+    typecheck.addArgs(&.{ "--dep", "objc" });
+    typecheck.addPrefixedFileArg("-Mdarwin=", fixture_out.path(b, "darwin.zig"));
+    typecheck.addPrefixedFileArg("-Mobjc=", b.path("src/objc.zig"));
+    typecheck.addArg("-lc");
+    test_step.dependOn(&typecheck.step);
 }
 
 const GenOptions = struct {
