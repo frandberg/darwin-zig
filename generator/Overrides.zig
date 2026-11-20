@@ -40,9 +40,6 @@ pub const OptionField = struct {
 };
 
 pub const File = struct {
-    /// Headers to import for this framework instead of `<Name/Name.h>`, for
-    /// frameworks without an umbrella header: `.{"IOKit/IOKitLib.h"}`.
-    headers: []const []const u8 = &.{},
     option_fields: []const OptionField = &.{},
     /// Types declared with `NS_OPTIONS`/`CF_OPTIONS` that are really plain
     /// enums (one value, not a set of flags), e.g. "SecPadding".
@@ -51,8 +48,6 @@ pub const File = struct {
 
 option_fields: std.ArrayList(OptionField) = .empty,
 plain_enums: std.ArrayList([]const u8) = .empty,
-/// Framework name (the file name without `.zon`) -> `File.headers`.
-headers: std.StringHashMapUnmanaged([]const []const u8) = .empty,
 
 /// Loads every `*.zon` file in `path`.
 pub fn load(gpa: Allocator, io: std.Io, path: []const u8) !Overrides {
@@ -77,7 +72,6 @@ pub fn load(gpa: Allocator, io: std.Io, path: []const u8) !Overrides {
             },
             else => return err,
         };
-        if (file.headers.len > 0) try o.headers.put(gpa, entry.name[0 .. entry.name.len - ".zon".len], file.headers);
         try o.option_fields.appendSlice(gpa, file.option_fields);
         try o.plain_enums.appendSlice(gpa, file.plain_enums);
     }

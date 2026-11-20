@@ -5,21 +5,19 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const clang = @import("clang.zig");
+
 const naming = @import("naming.zig");
-const Facts = @import("facts/Facts.zig");
+const Facts = @import("facts").Facts;
 const TypeRef = Facts.TypeRef;
 const Overrides = @import("Overrides.zig");
-const CK = clang.CursorKind;
-const TK = clang.TypeKind;
+const CK = @import("facts").kinds.CursorKind;
+const TK = @import("facts").kinds.TypeKind;
 
 const Generator = @This();
 
 fn oom() noreturn {
     @panic("out of memory");
 }
-
-pub const umbrella_file_name = "darwin_zig_umbrella.m";
 
 fn typeOf(g: *const Generator, r: TypeRef) *const Facts.Type {
     return g.facts.ty(r);

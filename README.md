@@ -62,13 +62,15 @@ In this repo:
 
 ## How it works
 
-1. **Parse.** `generator/` loads `libclang.dylib` with `dlopen` (Xcode
-   ships it, no headers needed). It parses one translation unit that
-   `#import`s each requested framework, with attributed types enabled so
-   nullability is visible.
-2. **Collect.** It gathers top-level declarations and records which
-   framework each one comes from (by header path). It also merges
-   categories into their classes.
+1. **Extract.** [apple-api-registry](../apple-api-registry)'s `apple-api
+   extract` parses one translation unit that `#import`s each requested
+   framework with libclang (from Xcode, loaded at run time) and writes the
+   **facts**: every declaration and type, as JSON. darwin-zig depends on the
+   registry (`build.zig.zon`) and runs it at build time; `--semantics`
+   passes the registry's hand-written entries, such as IOKit's headers.
+2. **Collect.** The generator (`generator/`, no libclang) reads the facts,
+   records which framework each declaration comes from (by header), and
+   merges categories into their classes.
 3. **Name.** Prefixes are stripped and names follow Zig style: one
    namespace per framework, with conflicts resolved per file.
 4. **Emit.** It writes one `.zig` file per framework. Requested frameworks
@@ -134,8 +136,8 @@ files Apple ships next to the headers (`Foundation.apinotes`, ...) with
 corrections the headers themselves don't carry, mainly nullability. Swift
 sees the same corrections, so a method that is non-optional in Swift is
 non-optional here too (in AppKit, 2,800 fewer optional return values).
-`--no-api-notes` turns this off; `--module-cache DIR` picks clang's module
-cache (default: clang's own).
+`apple-api extract --no-api-notes` turns this off; `--module-cache DIR`
+picks clang's module cache (default: clang's own).
 
 ## Overrides
 
@@ -154,8 +156,6 @@ its own guess wherever one applies. The format is documented in
   constants of another enum (`values_from`, as in `CGBitmapInfo`).
 - **`plain_enums`**: types declared as option sets that are really a single
   value (`SecPadding`).
-- **`headers`**: what to import for a framework without an umbrella header
-  (`IOKit` uses `IOKit/IOKitLib.h`).
 
 Entries are checked against the SDK on every generation: a constant outside
 its field's bits, overlapping fields or a prefix that matches nothing stops

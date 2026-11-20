@@ -1,12 +1,9 @@
 #!/bin/sh
-# Generates bindings for every framework in the SDK, one framework at a time,
-# and type-checks every generated declaration for arm64 and x86_64.
+# Generates bindings for every framework in the SDK, one framework at a time
+# (apple-api extract, then the generator), and type-checks every generated
+# declaration for arm64 and x86_64.
 #
 #   tools/sweep.sh OUTDIR [JOBS]
-#
-# With SWEEP_VIA_FACTS=1, each framework is generated through its facts JSON
-# (extract with --dump-facts, then generate with --from-facts), which must
-# give the same output.
 #
 # Writes OUTDIR/summary.tsv with one line per framework:
 #   framework  status  clang_errors  arm64_errors  x86_64_errors  skipped  sha256
@@ -22,29 +19,17 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
 (cd "$repo" && zig build)
-sdk=$(xcrun --sdk macosx --show-sdk-path)
-
-# Frameworks with an umbrella header, plus those given headers in overrides/.
-{
-    for d in "$sdk"/System/Library/Frameworks/*.framework; do
-        f=$(basename "$d" .framework)
-        [ -f "$d/Headers/$f.h" ] && echo "$f"
-    done
-    grep -l '\.headers' "$repo"/overrides/*.zon 2>/dev/null | xargs -n1 basename | sed 's/\.zon$//'
-} | sort -u > "$out/frameworks.txt"
+"$repo/zig-out/bin/apple-api" list-frameworks --semantics "$repo/zig-out/share/apple-api/semantics" > "$out/frameworks.txt"
 
 cat > "$out/one.sh" <<'EOF'
 #!/bin/sh
-repo=$1; out=$2; fw=$3; via_facts=${SWEEP_VIA_FACTS:-0}
+repo=$1; out=$2; fw=$3
 dir=$out/gen/$fw; log=$out/logs/$fw
 rm -rf "$dir"; mkdir -p "$dir" "$out/logs"
 gen() {
-    if [ "$via_facts" = 1 ]; then
-        "$repo/zig-out/bin/darwin-zig-generator" --overrides "$repo/overrides" --dump-facts "$out/logs/$fw.facts.json" --output "$dir.direct" "$fw" &&
-            "$repo/zig-out/bin/darwin-zig-generator" --overrides "$repo/overrides" --from-facts "$out/logs/$fw.facts.json" --output "$dir"
-        status=$?; rm -rf "$dir.direct" "$out/logs/$fw.facts.json"; return $status
-    fi
-    "$repo/zig-out/bin/darwin-zig-generator" --overrides "$repo/overrides" --output "$dir" "$fw"
+    "$repo/zig-out/bin/apple-api" extract --semantics "$repo/zig-out/share/apple-api/semantics" --output "$log.facts.json" "$fw" &&
+        "$repo/zig-out/bin/darwin-zig-generator" --facts "$log.facts.json" --overrides "$repo/overrides" --output "$dir"
+    status=$?; rm -f "$log.facts.json"; return $status
 }
 if ! gen > "$log.gen" 2>&1 || [ ! -f "$dir/darwin.zig" ]; then
     printf '%s\tgen_failed\t-\t-\t-\t-\t-\n' "$fw" > "$log.tsv"; exit 0

@@ -10,7 +10,9 @@ const std = @import("std");
 ///     exe.root_module.addImport("darwin", darwin.module("darwin"));
 ///
 /// The bindings are generated at build time from the SDK installed on the
-/// machine (found with `xcrun`), so nothing from the SDK is redistributed.
+/// machine (found with `xcrun`), so nothing from the SDK is redistributed:
+/// apple-api-registry's extractor writes the facts about the frameworks'
+/// API, and the generator turns them into Zig.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -21,14 +23,18 @@ pub fn build(b: *std.Build) void {
     const libclang = b.option([]const u8, "libclang", "Path to libclang.dylib (default: from the Xcode toolchain)");
     const clang_target = b.option([]const u8, "clang-target", "Target triple used to parse the headers (default: arm64-apple-macos14.0)");
 
-    // The generator runs on the build machine.
+    // Both tools run on the build machine.
+    const registry = b.dependency("apple_api_registry", .{ .target = b.graph.host, .optimize = .ReleaseSafe });
+    const extractor = registry.artifact("apple-api");
+    b.installArtifact(extractor);
+    b.installDirectory(.{ .source_dir = registry.path("semantics"), .install_dir = .prefix, .install_subdir = "share/apple-api/semantics" });
     const generator = b.addExecutable(.{
         .name = "darwin-zig-generator",
         .root_module = b.createModule(.{
             .root_source_file = b.path("generator/main.zig"),
             .target = b.graph.host,
             .optimize = .ReleaseSafe,
-            .link_libc = true,
+            .imports = &.{.{ .name = "facts", .module = registry.module("facts") }},
         }),
     });
     b.installArtifact(generator);
@@ -41,10 +47,17 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
-    const opts: GenOptions = .{ .sdk = sdk, .libclang = libclang, .clang_target = clang_target };
+    const opts: GenOptions = .{
+        .extractor = extractor,
+        .generator = generator,
+        .semantics = registry.path("semantics"),
+        .sdk = sdk,
+        .libclang = libclang,
+        .clang_target = clang_target,
+    };
 
     // The generated bindings.
-    const bindings = addBindings(b, generator, opts, frameworks);
+    const bindings = addBindings(b, opts, frameworks);
     const darwin = b.addModule("darwin", .{
         .root_source_file = bindings.path(b, "darwin.zig"),
         .target = target,
@@ -66,7 +79,7 @@ pub fn build(b: *std.Build) void {
     // They are only generated when an example step runs.
     const example_frameworks: []const []const u8 = &.{ "Foundation", "AppKit", "Metal" };
     const example_darwin = b.createModule(.{
-        .root_source_file = addBindings(b, generator, opts, example_frameworks).path(b, "darwin.zig"),
+        .root_source_file = addBindings(b, opts, example_frameworks).path(b, "darwin.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -96,27 +109,41 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("generator/naming.zig"),
             .target = b.graph.host,
+            .imports = &.{.{ .name = "facts", .module = registry.module("facts") }},
         }),
     });
     b.step("test", "Run generator unit tests").dependOn(&b.addRunArtifact(tests).step);
 }
 
 const GenOptions = struct {
+    extractor: *std.Build.Step.Compile,
+    generator: *std.Build.Step.Compile,
+    /// apple-api-registry's semantics.
+    semantics: std.Build.LazyPath,
     sdk: ?[]const u8,
     libclang: ?[]const u8,
     clang_target: ?[]const u8,
 };
 
-/// Runs the generator for `frameworks` and returns the output directory.
-fn addBindings(b: *std.Build, generator: *std.Build.Step.Compile, opts: GenOptions, frameworks: []const []const u8) std.Build.LazyPath {
-    const gen = b.addRunArtifact(generator);
-    if (opts.sdk) |s| gen.addArgs(&.{ "--sdk", s });
-    if (opts.libclang) |l| gen.addArgs(&.{ "--libclang", l });
-    if (opts.clang_target) |t| gen.addArgs(&.{ "--target", t });
+/// Extracts the facts for `frameworks`, generates their bindings and returns
+/// the output directory.
+fn addBindings(b: *std.Build, opts: GenOptions, frameworks: []const []const u8) std.Build.LazyPath {
+    const extract = b.addRunArtifact(opts.extractor);
+    extract.addArg("extract");
+    if (opts.sdk) |s| extract.addArgs(&.{ "--sdk", s });
+    if (opts.libclang) |l| extract.addArgs(&.{ "--libclang", l });
+    if (opts.clang_target) |t| extract.addArgs(&.{ "--target", t });
+    extract.addArg("--semantics");
+    extract.addDirectoryArg(opts.semantics);
+    extract.addArg("--output");
+    const facts = extract.addOutputFileArg("facts.json");
+    extract.addArgs(frameworks);
+
+    const gen = b.addRunArtifact(opts.generator);
+    gen.addArg("--facts");
+    gen.addFileArg(facts);
     gen.addArg("--overrides");
     gen.addDirectoryArg(b.path("overrides"));
     gen.addArg("--output");
-    const out_dir = gen.addOutputDirectoryArg("darwin");
-    gen.addArgs(frameworks);
-    return out_dir;
+    return gen.addOutputDirectoryArg("darwin");
 }
