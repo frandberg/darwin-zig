@@ -18,6 +18,7 @@ const std = @import("std");
 const clang = @import("clang.zig");
 const Generator = @import("Generator.zig");
 const Overrides = @import("Overrides.zig");
+const Collector = @import("Collector.zig");
 
 fn usage() noreturn {
     std.debug.print(
@@ -166,8 +167,17 @@ pub fn main(init: std.process.Init) !void {
     }
     if (errors > 0) std.debug.print("warning: {d} clang errors; output may be incomplete\n", .{errors});
 
-    var gen = Generator.init(gpa, &lib, &overrides, frameworks.items, platform);
-    gen.collect(lib.getTranslationUnitCursor(tu));
+    var collector = Collector.init(gpa, &lib, Generator.umbrella_file_name);
+    var facts = collector.collect(lib.getTranslationUnitCursor(tu), .{
+        .clang = lib.str(gpa, lib.getClangVersion()),
+        .target = target,
+        .api_notes = api_notes,
+        .requested = frameworks.items,
+    });
+    try facts.index(gpa);
+
+    var gen = Generator.init(gpa, &facts, &overrides, frameworks.items, platform);
+    gen.collect();
     gen.run();
     try gen.writeOutput(io, out_dir);
 }

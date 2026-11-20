@@ -140,6 +140,8 @@ pub const TypeKind = struct {
     pub const objc_object = 161;
     pub const objc_type_param = 162;
     pub const attributed = 163;
+    pub const variable_array = 115;
+    pub const dependent_sized_array = 116;
     pub const ext_vector = 176;
     pub const atomic = 177;
 };
@@ -238,6 +240,12 @@ pub const Lib = struct {
     getElementType: *const fn (Type) callconv(.c) Type,
     getNumElements: *const fn (Type) callconv(.c) c_longlong,
     isConstQualifiedType: *const fn (Type) callconv(.c) c_uint,
+    isVolatileQualifiedType: *const fn (Type) callconv(.c) c_uint,
+    isRestrictQualifiedType: *const fn (Type) callconv(.c) c_uint,
+    Type_getNumObjCTypeArgs: *const fn (Type) callconv(.c) c_uint,
+    Type_getObjCTypeArg: *const fn (Type, c_uint) callconv(.c) Type,
+    Type_getValueType: *const fn (Type) callconv(.c) Type,
+    getClangVersion: *const fn () callconv(.c) String,
     Type_getNullability: *const fn (Type) callconv(.c) Nullability,
     Type_getModifiedType: *const fn (Type) callconv(.c) Type,
     Type_getNamedType: *const fn (Type) callconv(.c) Type,
@@ -295,6 +303,19 @@ pub const Lib = struct {
             if (std.mem.eql(u8, self.str(gpa, self.getTokenSpelling(tu, t)), ident)) return true;
         }
         return false;
+    }
+
+    /// The spellings of the tokens in the source text of `c`.
+    pub fn tokenSpellings(self: *const Lib, gpa: Allocator, c: Cursor) []const []const u8 {
+        const tu = self.Cursor_getTranslationUnit(c);
+        var tokens: ?[*]Token = null;
+        var n: c_uint = 0;
+        self.tokenize(tu, self.getCursorExtent(c), &tokens, &n);
+        defer self.disposeTokens(tu, tokens, n);
+        const list = tokens orelse return &.{};
+        const out = gpa.alloc([]const u8, n) catch @panic("out of memory");
+        for (out, list[0..n]) |*o, t| o.* = self.str(gpa, self.getTokenSpelling(tu, t));
+        return out;
     }
 
     pub fn isNull(self: *const Lib, c: Cursor) bool {

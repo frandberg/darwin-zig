@@ -7,6 +7,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const clang = @import("clang.zig");
 const naming = @import("naming.zig");
+const Facts = @import("facts/Facts.zig");
+const TypeRef = Facts.TypeRef;
 const Overrides = @import("Overrides.zig");
 const CK = clang.CursorKind;
 const TK = clang.TypeKind;
@@ -18,6 +20,18 @@ fn oom() noreturn {
 }
 
 pub const umbrella_file_name = "darwin_zig_umbrella.m";
+
+fn typeOf(g: *const Generator, r: TypeRef) *const Facts.Type {
+    return g.facts.ty(r);
+}
+
+fn kindOf(g: *const Generator, r: TypeRef) c_int {
+    return g.facts.ty(r).kind;
+}
+
+fn canonicalKind(g: *const Generator, r: TypeRef) c_int {
+    return g.facts.ty(g.facts.ty(r).canonical).kind;
+}
 
 // ---------------------------------------------------------------------------
 // Output buffers
@@ -57,7 +71,7 @@ const DeclKind = enum { class, protocol, record, @"enum", typedef, function, var
 
 const Decl = struct {
     kind: DeclKind,
-    cursor: clang.Cursor,
+    fact: *const Facts.Decl,
     c_name: []const u8,
     file: []const u8,
     framework: []const u8,
@@ -81,7 +95,7 @@ const Loc = struct {
 };
 
 gpa: Allocator,
-lib: *const clang.Lib,
+facts: *const Facts,
 overrides: *const Overrides,
 requested: []const []const u8,
 /// Availability platform name: "macos", "ios", ...
@@ -90,14 +104,14 @@ platform: []const u8,
 decls: std.ArrayList(Decl) = .empty,
 by_usr: std.StringHashMapUnmanaged(u32) = .empty,
 /// Class USR -> categories (from requested frameworks) extending it.
-categories: std.StringHashMapUnmanaged(std.ArrayList(clang.Cursor)) = .empty,
+categories: std.StringHashMapUnmanaged(std.ArrayList(*const Facts.Decl)) = .empty,
 files: std.StringArrayHashMapUnmanaged(*FileOut) = .empty,
-file_locs: std.AutoHashMapUnmanaged(usize, Loc) = .empty,
+file_locs: std.AutoHashMapUnmanaged(u32, Loc) = .empty,
 queue: std.ArrayList(u32) = .empty,
 cur: *FileOut = undefined,
 
-pub fn init(gpa: Allocator, lib: *const clang.Lib, overrides: *const Overrides, requested: []const []const u8, platform: []const u8) Generator {
-    return .{ .gpa = gpa, .lib = lib, .overrides = overrides, .requested = requested, .platform = platform };
+pub fn init(gpa: Allocator, facts: *const Facts, overrides: *const Overrides, requested: []const []const u8, platform: []const u8) Generator {
+    return .{ .gpa = gpa, .facts = facts, .overrides = overrides, .requested = requested, .platform = platform };
 }
 
 fn isRequested(g: *const Generator, framework: []const u8) bool {
@@ -176,104 +190,72 @@ fn ensureFile(g: *Generator, stem: []const u8, framework: []const u8) void {
     gop.value_ptr.* = f;
 }
 
-fn location(g: *Generator, c: clang.Cursor) Loc {
-    var file: clang.File = null;
-    g.lib.getFileLocation(g.lib.getCursorLocation(c), &file, null, null, null);
-    const f = file orelse return .{};
-    const key = @intFromPtr(f);
-    if (g.file_locs.get(key)) |l| return l;
-    const path = g.lib.str(g.gpa, g.lib.getFileName(file));
-    const l = g.classifyPath(path);
-    g.file_locs.put(g.gpa, key, l) catch oom();
+fn location(g: *Generator, loc: Facts.Loc) Loc {
+    if (g.file_locs.get(loc.file)) |l| return l;
+    const l = g.classifyFile(g.facts.files[loc.file]);
+    g.file_locs.put(g.gpa, loc.file, l) catch oom();
     return l;
 }
 
-fn classifyPath(g: *Generator, path: []const u8) Loc {
-    if (std.mem.endsWith(u8, path, umbrella_file_name)) return .{};
-    var framework: []const u8 = "System";
-    var it = std.mem.splitScalar(u8, path, '/');
-    while (it.next()) |part| {
-        if (std.mem.endsWith(u8, part, ".framework")) framework = part[0 .. part.len - ".framework".len];
-    }
+fn classifyFile(g: *Generator, file: Facts.File) Loc {
+    var framework: []const u8 = if (file.framework.len > 0) file.framework else "System";
     // NSObject and NSInteger live in libobjc's headers but are Foundation API.
-    if (std.mem.endsWith(u8, path, "/usr/include/objc/NSObject.h") or
-        std.mem.endsWith(u8, path, "/usr/include/objc/NSObjCRuntime.h")) framework = "Foundation";
+    if (std.mem.eql(u8, file.name, "objc/NSObject.h") or std.mem.eql(u8, file.name, "objc/NSObjCRuntime.h")) framework = "Foundation";
     // Newer SDKs declare CGRect and friends in CoreFoundation; keep them in CoreGraphics.
-    if (std.mem.endsWith(u8, path, "/CFCGTypes.h")) framework = "CoreGraphics";
+    if (std.mem.endsWith(u8, file.name, "/CFCGTypes.h")) framework = "CoreGraphics";
     var stem: []const u8 = std.ascii.allocLowerString(g.gpa, framework) catch oom();
     if (naming.needsEscape(stem)) stem = g.concat(&.{ "fw_", stem });
     return .{ .framework = framework, .stem = stem, .skip = false };
 }
 
-pub fn collect(g: *Generator, tu: clang.Cursor) void {
-    const lib = g.lib;
-    for (lib.children(g.gpa, tu)) |c| {
-        const kind: DeclKind = switch (c.kind) {
-            CK.objc_interface_decl => .class,
-            CK.objc_protocol_decl => .protocol,
-            CK.struct_decl, CK.union_decl => .record,
-            CK.enum_decl => .@"enum",
-            CK.typedef_decl => .typedef,
-            CK.function_decl => .function,
-            CK.var_decl => .variable,
-            CK.objc_category_decl => {
-                g.addCategory(c);
+pub fn collect(g: *Generator) void {
+    for (g.facts.decls) |*fd| {
+        const kind: DeclKind = switch (fd.kind) {
+            .class => .class,
+            .protocol => .protocol,
+            .record => .record,
+            .@"enum" => .@"enum",
+            .typedef => .typedef,
+            .function => .function,
+            .variable => .variable,
+            .category => {
+                g.addCategory(fd);
                 continue;
             },
-            else => continue,
         };
-        const loc = g.location(c);
-        if (loc.skip) continue;
-        const usr = lib.usr(g.gpa, c);
-        if (usr.len == 0) continue;
-        const is_def = lib.isCursorDefinition(c) != 0;
-        if (g.by_usr.get(usr)) |idx| {
-            // Prefer the definition over forward declarations.
-            const d = &g.decls.items[idx];
-            if (is_def and lib.isCursorDefinition(d.cursor) == 0) d.cursor = c;
-            continue;
-        }
-        if (kind == .protocol and !is_def) continue;
-        const anonymous = (kind == .record or kind == .@"enum") and lib.Cursor_isAnonymous(c) != 0;
-        g.by_usr.put(g.gpa, usr, @intCast(g.decls.items.len)) catch oom();
+        const loc = g.location(fd.loc);
+        g.by_usr.put(g.gpa, fd.usr, @intCast(g.decls.items.len)) catch oom();
         g.decls.append(g.gpa, .{
             .kind = kind,
-            .cursor = c,
-            .c_name = if (anonymous) "" else lib.spelling(g.gpa, c),
+            .fact = fd,
+            .c_name = fd.name,
             .file = loc.stem,
             .framework = loc.framework,
             .requested = g.isRequested(loc.framework),
-            .anonymous = anonymous,
+            .anonymous = fd.anonymous,
         }) catch oom();
         g.ensureFile(loc.stem, loc.framework);
     }
     g.absorbTypedefs();
 }
 
-fn addCategory(g: *Generator, c: clang.Cursor) void {
-    const loc = g.location(c);
-    if (loc.skip or !g.isRequested(loc.framework)) return;
-    for (g.lib.children(g.gpa, c)) |ch| {
-        if (ch.kind != CK.objc_class_ref) continue;
-        const class_usr = g.lib.usr(g.gpa, g.lib.getCursorReferenced(ch));
-        const gop = g.categories.getOrPut(g.gpa, class_usr) catch oom();
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        gop.value_ptr.append(g.gpa, c) catch oom();
-        return;
-    }
+fn addCategory(g: *Generator, fd: *const Facts.Decl) void {
+    const loc = g.location(fd.loc);
+    if (!g.isRequested(loc.framework) or fd.super.len == 0) return;
+    const gop = g.categories.getOrPut(g.gpa, fd.super) catch oom();
+    if (!gop.found_existing) gop.value_ptr.* = .empty;
+    gop.value_ptr.append(g.gpa, fd) catch oom();
 }
 
 /// `typedef struct _NSRange {...} NSRange;` and `typedef NS_ENUM(...)`: the
 /// typedef and the tag become one Zig declaration named after the typedef.
 fn absorbTypedefs(g: *Generator) void {
-    const lib = g.lib;
     for (g.decls.items) |*d| {
         if (d.kind != .typedef) continue;
-        var n: clang.Nullability = .invalid;
-        const u = lib.desugar(lib.getTypedefDeclUnderlyingType(d.cursor), &n);
-        if (u.kind != TK.record and u.kind != TK.@"enum") continue;
-        const tag = lib.getTypeDeclaration(u);
-        const tidx = g.by_usr.get(lib.usr(g.gpa, tag)) orelse continue;
+        var n: Facts.Nullability = .invalid;
+        const u = g.facts.desugar(d.fact.underlying, &n);
+        if (g.kindOf(u) != TK.record and g.kindOf(u) != TK.@"enum") continue;
+        const tidx = g.by_usr.get(g.typeOf(u).decl) orelse continue;
         const t = &g.decls.items[tidx];
         if (t.typedef_name != null) continue;
         const same = t.c_name.len == 0 or
@@ -345,10 +327,9 @@ fn assignNames(g: *Generator) void {
 
 fn nameAnonymousEnum(g: *Generator, d: *Decl, f: *FileOut) void {
     var names: std.ArrayList([]const u8) = .empty;
-    for (g.lib.children(g.gpa, d.cursor)) |ch| {
-        if (ch.kind != CK.enum_constant_decl) continue;
-        if (g.lib.getCursorAvailability(ch) == .not_available) continue;
-        const raw = g.lib.spelling(g.gpa, ch);
+    for (d.fact.constants) |ec| {
+        if (ec.avail.state == .not_available) continue;
+        const raw = ec.name;
         const want = naming.snake(g.gpa, naming.stripPrefix(raw, prefixesFor(d.framework)));
         names.append(g.gpa, claim(f, g.gpa, want, "", raw)) catch oom();
     }
@@ -362,7 +343,7 @@ pub fn run(g: *Generator) void {
     g.assignNames();
     for (g.decls.items, 0..) |d, i| {
         if (!d.requested or d.absorbed_by != null) continue;
-        if (g.lib.getCursorAvailability(d.cursor) == .not_available) continue;
+        if (d.fact.avail.state == .not_available) continue;
         if (d.anonymous and d.kind != .@"enum") continue;
         g.enqueue(@intCast(i));
     }
@@ -379,11 +360,10 @@ fn enqueue(g: *Generator, idx: u32) void {
     g.queue.append(g.gpa, idx) catch oom();
 }
 
-fn lookup(g: *Generator, c: clang.Cursor) ?u32 {
-    if (g.lib.isNull(c)) return null;
-    const u = g.lib.usr(g.gpa, c);
-    if (u.len == 0) return null;
-    return g.by_usr.get(u);
+/// The collected declaration with key `k`.
+fn lookup(g: *Generator, k: []const u8) ?u32 {
+    if (k.len == 0) return null;
+    return g.by_usr.get(k);
 }
 
 /// A reference to a declaration from the current file, queueing it for
@@ -513,12 +493,11 @@ fn withNullability(g: *Generator, t: Ty, nullable: bool) Ty {
 }
 
 /// Classifies a C type. `self_ty` is what `instancetype` means here.
-fn classify(g: *Generator, t_in: clang.Type, self_ty: []const u8) Ty {
-    const lib = g.lib;
-    var n: clang.Nullability = .invalid;
-    const t = lib.desugar(t_in, &n);
+fn classify(g: *Generator, t_in: TypeRef, self_ty: []const u8) Ty {
+    var n: Facts.Nullability = .invalid;
+    const t = g.facts.desugar(t_in, &n);
     const nullable = n != .nonnull;
-    switch (t.kind) {
+    switch (g.kindOf(t)) {
         TK.void_type => return .void,
         TK.typedef => return g.classifyTypedef(t, n, self_ty),
         TK.objc_object_pointer => return g.classifyObjectPointer(t, nullable),
@@ -529,75 +508,73 @@ fn classify(g: *Generator, t_in: clang.Type, self_ty: []const u8) Ty {
         TK.block_pointer => return g.classifyBlock(t, nullable, self_ty),
         TK.record, TK.@"enum" => return g.classifyTag(t),
         TK.constant_array => {
-            const elem = g.classify(lib.getArrayElementType(t), self_ty);
+            const elem = g.classify(g.typeOf(t).element, self_ty);
             if (elem == .unsupported) return elem;
-            return .{ .plain = g.fmt("[{d}]{s}", .{ lib.getArraySize(t), g.abi(elem) }) };
+            return .{ .plain = g.fmt("[{d}]{s}", .{ g.typeOf(t).count, g.abi(elem) }) };
         },
         TK.incomplete_array => {
-            const elem = g.classify(lib.getArrayElementType(t), self_ty);
+            const elem = g.classify(g.typeOf(t).element, self_ty);
             if (elem == .unsupported) return elem;
             return .{ .plain = g.concat(&.{ "[*]", g.abi(elem) }) };
         },
         TK.complex => {
-            const elem = g.classify(lib.getElementType(t), self_ty);
-            if (elem != .plain) return .{ .unsupported = lib.typeSpelling(g.gpa, t) };
+            const elem = g.classify(g.typeOf(t).element, self_ty);
+            if (elem != .plain) return .{ .unsupported = g.typeOf(t).spelling };
             return .{ .plain = g.fmt("objc.Complex({s})", .{elem.plain}) };
         },
         TK.vector, TK.ext_vector => {
-            const elem = g.classify(lib.getElementType(t), self_ty);
-            if (elem != .plain) return .{ .unsupported = lib.typeSpelling(g.gpa, t) };
-            return .{ .plain = g.fmt("@Vector({d}, {s})", .{ lib.getNumElements(t), elem.plain }) };
+            const elem = g.classify(g.typeOf(t).element, self_ty);
+            if (elem != .plain) return .{ .unsupported = g.typeOf(t).spelling };
+            return .{ .plain = g.fmt("@Vector({d}, {s})", .{ g.typeOf(t).count, elem.plain }) };
         },
         TK.function_proto, TK.function_no_proto => {
-            const f = g.fnType(t, self_ty) orelse return .{ .unsupported = lib.typeSpelling(g.gpa, t) };
+            const f = g.fnType(t, self_ty) orelse return .{ .unsupported = g.typeOf(t).spelling };
             return .{ .plain = f };
         },
         else => {
-            if (builtinName(t.kind)) |b| return .{ .plain = b };
-            return .{ .unsupported = lib.typeSpelling(g.gpa, t) };
+            if (builtinName(g.kindOf(t))) |b| return .{ .plain = b };
+            return .{ .unsupported = g.typeOf(t).spelling };
         },
     }
 }
 
 /// Classifies a parameter type. Array parameters decay to pointers, as in C:
 /// `uuid_t bytes` is `*[16]u8`, `NSRect rects[]` is `[*]Rect`.
-fn classifyParam(g: *Generator, t_in: clang.Type) Ty {
-    const lib = g.lib;
-    var n: clang.Nullability = .invalid;
-    const t = lib.desugar(t_in, &n);
-    const canon = lib.getCanonicalType(t);
-    if (canon.kind != TK.constant_array and canon.kind != TK.incomplete_array) return g.classify(t_in, "Self");
-    const elem_t = lib.getArrayElementType(canon);
+fn classifyParam(g: *Generator, t_in: TypeRef) Ty {
+    var n: Facts.Nullability = .invalid;
+    const t = g.facts.desugar(t_in, &n);
+    const canon = g.typeOf(t).canonical;
+    if (g.kindOf(canon) != TK.constant_array and g.kindOf(canon) != TK.incomplete_array) return g.classify(t_in, "Self");
+    const elem_t = g.typeOf(canon).element;
     const elem = g.classify(elem_t, "Self");
     if (elem == .unsupported) return elem;
-    const is_const = lib.isConstQualifiedType(t) != 0 or lib.isConstQualifiedType(elem_t) != 0;
+    const is_const = g.typeOf(t).is_const or g.typeOf(elem_t).is_const;
     const opt: []const u8 = if (n == .nonnull) "" else "?";
     const constq: []const u8 = if (is_const) "const " else "";
-    if (canon.kind == TK.constant_array)
-        return .{ .plain = g.fmt("{s}*{s}[{d}]{s}", .{ opt, constq, lib.getArraySize(canon), g.abi(elem) }) };
+    if (g.kindOf(canon) == TK.constant_array)
+        return .{ .plain = g.fmt("{s}*{s}[{d}]{s}", .{ opt, constq, g.typeOf(canon).count, g.abi(elem) }) };
     return .{ .plain = g.concat(&.{ opt, "[*]", constq, g.abi(elem) }) };
 }
 
-fn classifyTypedef(g: *Generator, t: clang.Type, n: clang.Nullability, self_ty: []const u8) Ty {
-    const lib = g.lib;
-    const name = lib.str(g.gpa, lib.getTypedefName(t));
+fn classifyTypedef(g: *Generator, t: TypeRef, n: Facts.Nullability, self_ty: []const u8) Ty {
+    const name = g.typeOf(t).typedef_name;
     if (std.mem.eql(u8, name, "BOOL")) return .objc_bool;
     if (std.mem.eql(u8, name, "instancetype"))
         return .{ .object = .{ .target = self_ty, .nullable = n != .nonnull, .is_string = false } };
     if (fixedTypedef(name)) |z| return .{ .plain = z };
 
-    const canon = lib.getCanonicalType(t);
-    if (canon.kind == TK.void_type) return .void;
+    const canon_kind = g.canonicalKind(t);
+    if (canon_kind == TK.void_type) return .void;
 
-    const decl = lib.getTypeDeclaration(t);
-    const underlying = lib.getTypedefDeclUnderlyingType(decl);
+    const decl = g.typeOf(t).decl;
+    const underlying = g.typeOf(t).underlying;
     // Numeric typedef chains (NSStringEncoding -> NSUInteger -> unsigned long)
     // resolve to the first well-known name, else the builtin.
-    if (builtinName(canon.kind)) |b| {
-        if (lib.isNull(decl)) return .{ .plain = b };
+    if (builtinName(canon_kind)) |b| {
+        if (decl.len == 0) return .{ .plain = b };
         return g.classify(underlying, self_ty);
     }
-    switch (canon.kind) {
+    switch (canon_kind) {
         // Object, class, selector and block typedefs are looked through so the
         // nice API (subclass-accepting parameters, strings) still applies.
         TK.objc_object_pointer, TK.objc_id, TK.objc_class, TK.objc_sel, TK.block_pointer => {
@@ -609,22 +586,21 @@ fn classifyTypedef(g: *Generator, t: clang.Type, n: clang.Nullability, self_ty: 
     }
     const idx = g.lookup(decl) orelse return g.classify(underlying, self_ty);
     const ref = g.refIdx(idx);
-    if (canon.kind == TK.pointer) {
+    if (canon_kind == TK.pointer) {
         return .{ .plain = if (n == .nonnull) ref else g.concat(&.{ "?", ref }) };
     }
     return .{ .plain = ref };
 }
 
-fn classifyObjectPointer(g: *Generator, t: clang.Type, nullable: bool) Ty {
-    const lib = g.lib;
+fn classifyObjectPointer(g: *Generator, t: TypeRef, nullable: bool) Ty {
     // `__kindof NSWindow *` has an attributed pointee; look through it.
-    var pn: clang.Nullability = .invalid;
-    const pointee = lib.desugar(lib.getPointeeType(t), &pn);
+    var pn: Facts.Nullability = .invalid;
+    const pointee = g.facts.desugar(g.typeOf(t).pointee, &pn);
     var base = pointee;
-    if (pointee.kind == TK.objc_object) base = lib.Type_getObjCObjectBaseType(pointee);
-    switch (base.kind) {
+    if (g.kindOf(pointee) == TK.objc_object) base = g.typeOf(pointee).base;
+    switch (g.kindOf(base)) {
         TK.objc_interface => {
-            const idx = g.lookup(lib.getTypeDeclaration(base)) orelse
+            const idx = g.lookup(g.typeOf(base).decl) orelse
                 return .{ .object = .{ .target = "objc.Object", .nullable = nullable, .is_string = false } };
             const is_string = std.mem.eql(u8, g.decls.items[idx].c_name, "NSString");
             return .{ .object = .{ .target = g.refIdx(idx), .nullable = nullable, .is_string = is_string } };
@@ -632,8 +608,8 @@ fn classifyObjectPointer(g: *Generator, t: clang.Type, nullable: bool) Ty {
         TK.objc_class => return .{ .plain = if (nullable) "?*objc.Class" else "*objc.Class" },
         else => {
             // id<SomeProtocol>: use the protocol type when there's exactly one.
-            if (pointee.kind == TK.objc_object and lib.Type_getNumObjCProtocolRefs(pointee) == 1) {
-                const proto = lib.Type_getObjCProtocolDecl(pointee, 0);
+            if (g.kindOf(pointee) == TK.objc_object and g.typeOf(pointee).protocols.len == 1) {
+                const proto = g.typeOf(pointee).protocols[0];
                 if (g.lookup(proto)) |idx| {
                     if (!std.mem.eql(u8, g.decls.items[idx].c_name, "NSObject"))
                         return .{ .object = .{ .target = g.refIdx(idx), .nullable = nullable, .is_string = false } };
@@ -644,12 +620,11 @@ fn classifyObjectPointer(g: *Generator, t: clang.Type, nullable: bool) Ty {
     }
 }
 
-fn classifyPointer(g: *Generator, t: clang.Type, nullable: bool, self_ty: []const u8) Ty {
-    const lib = g.lib;
-    const pointee_raw = lib.getPointeeType(t);
-    var cn: clang.Nullability = .invalid;
-    const is_const = lib.isConstQualifiedType(pointee_raw) != 0 or lib.isConstQualifiedType(lib.desugar(pointee_raw, &cn)) != 0;
-    const canon = lib.getCanonicalType(pointee_raw);
+fn classifyPointer(g: *Generator, t: TypeRef, nullable: bool, self_ty: []const u8) Ty {
+    const pointee_raw = g.typeOf(t).pointee;
+    var cn: Facts.Nullability = .invalid;
+    const is_const = g.typeOf(pointee_raw).is_const or g.typeOf(g.facts.desugar(pointee_raw, &cn)).is_const;
+    const canon = g.typeOf(g.typeOf(pointee_raw).canonical);
     const opt: []const u8 = if (nullable) "?" else "";
     const constq: []const u8 = if (is_const) "const " else "";
 
@@ -658,9 +633,9 @@ fn classifyPointer(g: *Generator, t: clang.Type, nullable: bool, self_ty: []cons
     if (canon.kind == TK.void_type)
         return .{ .plain = g.concat(&.{ opt, "*", constq, "anyopaque" }) };
     if (canon.kind == TK.function_proto or canon.kind == TK.function_no_proto) {
-        var pn: clang.Nullability = .invalid;
-        const f = g.fnType(lib.desugar(pointee_raw, &pn), self_ty) orelse
-            return .{ .unsupported = lib.typeSpelling(g.gpa, t) };
+        var pn: Facts.Nullability = .invalid;
+        const f = g.fnType(g.facts.desugar(pointee_raw, &pn), self_ty) orelse
+            return .{ .unsupported = g.typeOf(t).spelling };
         return .{ .plain = g.concat(&.{ opt, "*const ", f }) };
     }
     const inner = g.classify(pointee_raw, self_ty);
@@ -674,18 +649,16 @@ fn classifyPointer(g: *Generator, t: clang.Type, nullable: bool, self_ty: []cons
     return .{ .plain = g.concat(&.{ opt, if (many) "[*]" else "*", constq, g.abi(inner) }) };
 }
 
-fn classifyBlock(g: *Generator, t: clang.Type, nullable: bool, self_ty: []const u8) Ty {
-    const lib = g.lib;
-    var pn: clang.Nullability = .invalid;
-    const proto = lib.desugar(lib.getPointeeType(t), &pn);
-    const ret = g.classify(lib.getResultType(proto), self_ty);
+fn classifyBlock(g: *Generator, t: TypeRef, nullable: bool, self_ty: []const u8) Ty {
+    var pn: Facts.Nullability = .invalid;
+    const proto = g.facts.desugar(g.typeOf(t).pointee, &pn);
+    const ret = g.classify(g.typeOf(proto).result, self_ty);
     if (ret == .unsupported) return ret;
     var b: Buf = .{ .gpa = g.gpa };
     if (nullable) b.write("?");
     b.write("*const objc.Block(fn (");
-    const count: usize = @intCast(@max(0, lib.getNumArgTypes(proto)));
-    for (0..count) |i| {
-        const a = g.classify(lib.getArgType(proto, @intCast(i)), self_ty);
+    for (g.typeOf(proto).params, 0..) |param, i| {
+        const a = g.classify(param, self_ty);
         if (a == .unsupported) return a;
         if (i != 0) b.write(", ");
         b.write(g.abi(a));
@@ -695,57 +668,52 @@ fn classifyBlock(g: *Generator, t: clang.Type, nullable: bool, self_ty: []const 
 }
 
 /// `fn (A, B) callconv(.c) R` for a function type.
-fn fnType(g: *Generator, proto: clang.Type, self_ty: []const u8) ?[]const u8 {
-    const lib = g.lib;
-    const ret = g.classify(lib.getResultType(proto), self_ty);
+fn fnType(g: *Generator, proto: TypeRef, self_ty: []const u8) ?[]const u8 {
+    const ret = g.classify(g.typeOf(proto).result, self_ty);
     if (ret == .unsupported) return null;
     var b: Buf = .{ .gpa = g.gpa };
     b.write("fn (");
-    const count: usize = if (proto.kind == TK.function_proto) @intCast(@max(0, lib.getNumArgTypes(proto))) else 0;
-    for (0..count) |i| {
-        const a = g.classify(lib.getArgType(proto, @intCast(i)), self_ty);
+    // Only function prototypes contribute parameters (a typedef of a function
+    // type has a result type but is treated as taking none).
+    const params = if (g.kindOf(proto) == TK.function_proto) g.typeOf(proto).params else &.{};
+    const count = params.len;
+    for (params, 0..) |param, i| {
+        const a = g.classify(param, self_ty);
         if (a == .unsupported) return null;
         if (i != 0) b.write(", ");
         b.write(g.abi(a));
     }
-    if (proto.kind == TK.function_proto and lib.isFunctionTypeVariadic(proto) != 0) {
+    if (g.kindOf(proto) == TK.function_proto and g.typeOf(proto).variadic) {
         b.write(if (count == 0) "..." else ", ...");
     }
     b.print(") callconv(.c) {s}", .{g.abi(ret)});
     return b.items();
 }
 
-fn classifyTag(g: *Generator, t: clang.Type) Ty {
-    const lib = g.lib;
-    var decl = lib.getTypeDeclaration(t);
-    const def = lib.getCursorDefinition(decl);
-    if (!lib.isNull(def)) decl = def;
-    if (g.lookup(decl)) |idx| {
+fn classifyTag(g: *Generator, t: TypeRef) Ty {
+    const key = g.typeOf(t).decl;
+    if (g.lookup(key)) |idx| {
         const d = g.decls.items[idx];
         if (!d.anonymous) return .{ .plain = g.refIdx(idx) };
     }
+    const fd = g.facts.decl(key);
     // Anonymous: inline the struct/union, or use the enum's integer type.
-    if (t.kind == TK.@"enum") {
-        const it = g.classify(lib.getEnumDeclIntegerType(decl), "Self");
+    if (g.kindOf(t) == TK.@"enum") {
+        const it = g.classify(if (fd) |e| e.int_type else Facts.invalid_type, "Self");
         return if (it == .plain) it else .{ .plain = "c_int" };
     }
-    if (lib.isNull(def)) return .{ .plain = "anyopaque" };
+    const def = fd orelse return .{ .plain = "anyopaque" };
+    if (!def.defined) return .{ .plain = "anyopaque" };
     return .{ .plain = g.recordBody(def, 0) };
 }
 
 // ---------------------------------------------------------------------------
 // Docs
 
-fn availabilityDoc(g: *Generator, c: clang.Cursor) ?[]const u8 {
-    const lib = g.lib;
-    var avail: [8]clang.PlatformAvailability = undefined;
-    var always_deprecated: c_int = 0;
-    const n = lib.getCursorPlatformAvailability(c, &always_deprecated, null, null, null, &avail, avail.len);
-    const count: usize = @intCast(@min(@max(n, 0), avail.len));
-    defer for (avail[0..count]) |*a| lib.disposeCXPlatformAvailability(a);
-    for (avail[0..count]) |a| {
-        const p = lib.getCString(a.platform) orelse continue;
-        const plat = std.mem.span(p);
+fn availabilityDoc(g: *Generator, avail: *const Facts.Availability) ?[]const u8 {
+    // At most the first 8 platforms, as libclang reports them.
+    for (avail.platforms[0..@min(avail.platforms.len, 8)]) |a| {
+        const plat = a.name;
         const matches = std.mem.eql(u8, plat, g.platform) or
             (std.mem.eql(u8, g.platform, "macos") and std.mem.eql(u8, plat, "macosx"));
         if (!matches) continue;
@@ -757,13 +725,13 @@ fn availabilityDoc(g: *Generator, c: clang.Cursor) ?[]const u8 {
         }
         if (b.items().len > 0) return b.items();
     }
-    if (always_deprecated != 0) return "deprecated";
+    if (avail.always_deprecated) return "deprecated";
     return null;
 }
 
-fn writeDeclDoc(g: *Generator, out: *Buf, indent: []const u8, c_name: []const u8, c: clang.Cursor) void {
+fn writeDeclDoc(g: *Generator, out: *Buf, indent: []const u8, c_name: []const u8, avail: *const Facts.Availability) void {
     out.print("{s}/// `{s}`", .{ indent, c_name });
-    if (g.availabilityDoc(c)) |a| out.print(" ({s})", .{a});
+    if (g.availabilityDoc(avail)) |a| out.print(" ({s})", .{a});
     out.write("\n");
 }
 
@@ -771,7 +739,7 @@ fn writeDeclDoc(g: *Generator, out: *Buf, indent: []const u8, c_name: []const u8
 // Classes and protocols
 
 const Method = struct {
-    cursor: clang.Cursor,
+    fact: *const Facts.Method,
     selector: []const u8,
     is_class: bool,
     optional: bool,
@@ -798,24 +766,22 @@ fn isHelperSelector(sel: []const u8) bool {
     return false;
 }
 
-fn returnsObject(g: *Generator, m: clang.Cursor) bool {
-    const canon = g.lib.getCanonicalType(g.lib.getCursorResultType(m));
-    return canon.kind == TK.objc_object_pointer or canon.kind == TK.objc_id;
+fn returnsObject(g: *Generator, m: *const Facts.Method) bool {
+    const k = g.canonicalKind(m.result);
+    return k == TK.objc_object_pointer or k == TK.objc_id;
 }
 
-fn addMethods(g: *Generator, set: *MethodSet, container: clang.Cursor, filter: Filter, inherited_from: ?[]const u8) void {
-    const lib = g.lib;
-    for (lib.children(g.gpa, container)) |ch| {
-        if (ch.kind != CK.objc_instance_method_decl and ch.kind != CK.objc_class_method_decl) continue;
-        const is_class = ch.kind == CK.objc_class_method_decl;
-        const sel = lib.spelling(g.gpa, ch);
+fn addMethods(g: *Generator, set: *MethodSet, container: *const Facts.Decl, filter: Filter, inherited_from: ?[]const u8) void {
+    for (container.methods) |*ch| {
+        const is_class = ch.class_method;
+        const sel = ch.selector;
         const key = g.concat(&.{ if (is_class) "+" else "-", sel });
         if (set.seen.contains(key) or set.blocked.contains(key)) continue;
-        if (lib.getCursorAvailability(ch) == .not_available) {
+        if (ch.avail.state == .not_available) {
             set.blocked.put(g.gpa, key, {}) catch oom();
             continue;
         }
-        const optional = lib.Cursor_isObjCOptional(ch) != 0;
+        const optional = ch.optional;
         switch (filter) {
             .all => {},
             .required => if (optional) continue,
@@ -823,7 +789,7 @@ fn addMethods(g: *Generator, set: *MethodSet, container: clang.Cursor, filter: F
         if (isHelperSelector(sel)) continue;
         set.seen.put(g.gpa, key, {}) catch oom();
         set.list.append(g.gpa, .{
-            .cursor = ch,
+            .fact = ch,
             .selector = sel,
             .is_class = is_class,
             .optional = optional,
@@ -832,39 +798,27 @@ fn addMethods(g: *Generator, set: *MethodSet, container: clang.Cursor, filter: F
     }
 }
 
-fn referencedDefinition(g: *Generator, ref: clang.Cursor) ?clang.Cursor {
-    const r = g.lib.getCursorReferenced(ref);
-    if (g.lib.isNull(r)) return null;
-    const d = g.lib.getCursorDefinition(r);
-    return if (g.lib.isNull(d)) r else d;
+fn superclassOf(g: *Generator, class: *const Facts.Decl) ?*const Facts.Decl {
+    return g.facts.decl(class.super);
 }
 
-fn superclassOf(g: *Generator, class: clang.Cursor) ?clang.Cursor {
-    for (g.lib.children(g.gpa, class)) |ch| {
-        if (ch.kind == CK.objc_super_class_ref) return g.referencedDefinition(ch);
-    }
-    return null;
-}
-
-fn categoriesOf(g: *Generator, class: clang.Cursor) []const clang.Cursor {
-    const u = g.lib.usr(g.gpa, class);
-    if (g.categories.get(u)) |list| return list.items;
+fn categoriesOf(g: *Generator, class: *const Facts.Decl) []const *const Facts.Decl {
+    if (g.categories.get(class.usr)) |list| return list.items;
     return &.{};
 }
 
 /// Adds the methods of the protocols `container` adopts (or, for a protocol,
 /// extends), recursively. Classes take only `.required` ones.
-fn addProtocolMethods(g: *Generator, set: *MethodSet, container: clang.Cursor, filter: Filter, depth: usize) void {
+fn addProtocolMethods(g: *Generator, set: *MethodSet, container: *const Facts.Decl, filter: Filter, depth: usize) void {
     if (depth > 8) return;
-    for (g.lib.children(g.gpa, container)) |ch| {
-        if (ch.kind != CK.objc_protocol_ref) continue;
-        const proto = g.referencedDefinition(ch) orelse continue;
+    for (container.protocols) |key| {
+        const proto = g.facts.decl(key) orelse continue;
         g.addMethods(set, proto, filter, null);
         g.addProtocolMethods(set, proto, filter, depth + 1);
     }
 }
 
-fn collectClassMethods(g: *Generator, class: clang.Cursor) []Method {
+fn collectClassMethods(g: *Generator, class: *const Facts.Decl) []Method {
     var set: MethodSet = .{};
     g.addMethods(&set, class, .all, null);
     for (g.categoriesOf(class)) |cat| g.addMethods(&set, cat, .all, null);
@@ -879,7 +833,7 @@ fn collectClassMethods(g: *Generator, class: clang.Cursor) []Method {
     while (sup) |s| : (sup = g.superclassOf(s)) {
         guard += 1;
         if (guard > 64) break;
-        const name = g.lib.spelling(g.gpa, s);
+        const name = s.name;
         g.addMethods(&set, s, .all, name);
         for (g.categoriesOf(s)) |cat| g.addMethods(&set, cat, .all, name);
         g.addProtocolMethods(&set, s, .required, 0);
@@ -893,25 +847,23 @@ fn collectClassMethods(g: *Generator, class: clang.Cursor) []Method {
 /// parameter is `NSError **` and the method returns `BOOL` or an object,
 /// unless the header opts out with `NS_SWIFT_NOTHROW`.
 fn isErrorTransform(g: *Generator, m: Method) bool {
-    const lib = g.lib;
-    const nargs = lib.Cursor_getNumArguments(m.cursor);
-    if (nargs <= 0) return false;
-    const arg = lib.Cursor_getArgument(m.cursor, @intCast(nargs - 1));
-    var n: clang.Nullability = .invalid;
-    const t = lib.desugar(lib.getCursorType(arg), &n);
-    if (t.kind != TK.pointer) return false;
-    var n2: clang.Nullability = .invalid;
-    const inner = lib.desugar(lib.getPointeeType(t), &n2);
-    if (inner.kind != TK.objc_object_pointer) return false;
-    const pointee = lib.getPointeeType(inner);
-    if (pointee.kind != TK.objc_interface) return false;
-    if (!std.mem.eql(u8, lib.typeSpelling(g.gpa, pointee), "NSError")) return false;
-    const rc = lib.getCanonicalType(lib.getCursorResultType(m.cursor));
-    const is_bool = rc.kind == TK.bool_type or rc.kind == TK.schar;
-    if (!is_bool and rc.kind != TK.objc_object_pointer and rc.kind != TK.objc_id) return false;
+    const params = m.fact.params;
+    if (params.len == 0) return false;
+    var n: Facts.Nullability = .invalid;
+    const t = g.facts.desugar(params[params.len - 1].type, &n);
+    if (g.kindOf(t) != TK.pointer) return false;
+    var n2: Facts.Nullability = .invalid;
+    const inner = g.facts.desugar(g.typeOf(t).pointee, &n2);
+    if (g.kindOf(inner) != TK.objc_object_pointer) return false;
+    const pointee = g.typeOf(inner).pointee;
+    if (g.kindOf(pointee) != TK.objc_interface) return false;
+    if (!std.mem.eql(u8, g.typeOf(pointee).spelling, "NSError")) return false;
+    const rc = g.canonicalKind(m.fact.result);
+    const is_bool = rc == TK.bool_type or rc == TK.schar;
+    if (!is_bool and rc != TK.objc_object_pointer and rc != TK.objc_id) return false;
     // `NS_SWIFT_NOTHROW` is `__attribute__((swift_error(none)))`: the return
     // value is a real answer (e.g. "is it reachable?"), not a failure flag.
-    return !lib.hasToken(g.gpa, m.cursor, "NS_SWIFT_NOTHROW") and !lib.hasToken(g.gpa, m.cursor, "swift_error");
+    return m.fact.swift_error.len == 0;
 }
 
 const reserved_members = [_][]const u8{ "Self", "Super", "objc_name", "objc_kind", "class", "protocol", "as", "retain", "release", "autorelease", "self", "implement", "Methods" };
@@ -920,7 +872,7 @@ const reserved_members = [_][]const u8{ "Self", "Super", "objc_name", "objc_kind
 fn nameMethods(g: *Generator, methods: []Method, members: *std.StringHashMapUnmanaged(void)) void {
     for (reserved_members) |r| members.put(g.gpa, r, {}) catch oom();
     for (methods) |*m| {
-        m.static_init = !m.is_class and naming.isInitFamily(m.selector) and g.returnsObject(m.cursor);
+        m.static_init = !m.is_class and naming.isInitFamily(m.selector) and g.returnsObject(m.fact);
         m.error_transform = g.isErrorTransform(m.*);
     }
     // Names the methods would get without any error-union renaming.
@@ -962,10 +914,10 @@ fn paramName(g: *Generator, raw: []const u8, index: usize, members: *const std.S
 
 const Param = struct { name: []const u8, ty: Ty };
 
-fn errorTarget(g: *Generator, arg: clang.Cursor) []const u8 {
-    var n: clang.Nullability = .invalid;
-    const t = g.lib.desugar(g.lib.getCursorType(arg), &n);
-    const inner = g.classify(g.lib.getPointeeType(t), "Self");
+fn errorTarget(g: *Generator, arg: Facts.Param) []const u8 {
+    var n: Facts.Nullability = .invalid;
+    const t = g.facts.desugar(arg.type, &n);
+    const inner = g.classify(g.typeOf(t).pointee, "Self");
     return switch (inner) {
         .object => |o| o.target,
         else => "objc.Object",
@@ -973,47 +925,46 @@ fn errorTarget(g: *Generator, arg: clang.Cursor) []const u8 {
 }
 
 fn renderMethod(g: *Generator, out: *Buf, m: Method, members: *const std.StringHashMapUnmanaged(void), owner_c_name: []const u8) void {
-    const lib = g.lib;
     const prefix: []const u8 = if (m.is_class) "+" else "-";
-    if (lib.Cursor_isVariadic(m.cursor) != 0) {
+    if (m.fact.variadic) {
         out.print("    // skipped {s}[{s} {s}]: variadic methods are not supported yet\n\n", .{ prefix, owner_c_name, m.selector });
         return;
     }
-    const ret = g.classify(lib.getCursorResultType(m.cursor), "Self");
+    const ret = g.classify(m.fact.result, "Self");
     if (ret == .unsupported) {
         out.print("    // skipped {s}[{s} {s}]: unsupported return type `{s}`\n\n", .{ prefix, owner_c_name, m.selector, ret.unsupported });
         return;
     }
-    const nargs: usize = @intCast(@max(0, lib.Cursor_getNumArguments(m.cursor)));
+    const nargs: usize = m.fact.params.len;
     const nparams = if (m.error_transform) nargs - 1 else nargs;
     var params: std.ArrayList(Param) = .empty;
     var used: std.StringHashMapUnmanaged(void) = .empty;
     for (0..nparams) |i| {
-        const a = lib.Cursor_getArgument(m.cursor, @intCast(i));
-        const ty = g.classifyParam(lib.getCursorType(a));
+        const a = m.fact.params[i];
+        const ty = g.classifyParam(a.type);
         if (ty == .unsupported) {
             out.print("    // skipped {s}[{s} {s}]: unsupported parameter type `{s}`\n\n", .{ prefix, owner_c_name, m.selector, ty.unsupported });
             return;
         }
         if (ty == .void) return;
-        const pname = g.paramName(lib.spelling(g.gpa, a), i, members, &used);
+        const pname = g.paramName(a.name, i, members, &used);
         params.append(g.gpa, .{ .name = naming.ident(g.gpa, pname), .ty = ty }) catch oom();
     }
     const err_target = if (m.error_transform)
-        g.errorTarget(lib.Cursor_getArgument(m.cursor, @intCast(nargs - 1)))
+        g.errorTarget(m.fact.params[nargs - 1])
     else
         "";
 
     // Ownership: Cocoa naming conventions plus explicit attributes.
     var owned = naming.isOwnedFamily(m.selector) or m.static_init;
-    for (lib.children(g.gpa, m.cursor)) |ch| {
-        if (ch.kind == CK.ns_returns_retained) owned = true;
-        if (ch.kind == CK.ns_returns_not_retained) owned = false;
+    for (m.fact.attrs) |attr| {
+        if (attr == CK.ns_returns_retained) owned = true;
+        if (attr == CK.ns_returns_not_retained) owned = false;
     }
 
     // Doc comment.
     out.print("    /// `{s}[{s} {s}]`\n", .{ prefix, m.inherited_from orelse owner_c_name, m.selector });
-    if (g.availabilityDoc(m.cursor)) |a| out.print("    /// Availability: {s}\n", .{a});
+    if (g.availabilityDoc(&m.fact.avail)) |a| out.print("    /// Availability: {s}\n", .{a});
     if (owned and ret != .void and ret != .objc_bool) out.write("    /// The caller owns the returned object (`release` it when done).\n");
     if (m.static_init) out.write("    /// Allocates and initializes a new instance (`[[Self alloc] init...]`).\n");
     if (m.error_transform) out.write("    /// On failure returns `error.NSError`; see `objc.lastError`.\n");
@@ -1133,11 +1084,11 @@ fn renderClass(g: *Generator, idx: u32) void {
     const d = g.decls.items[idx];
     const out = &g.cur.body;
     const super: []const u8 = blk: {
-        const s = g.superclassOf(d.cursor) orelse break :blk "void";
-        const sidx = g.lookup(s) orelse break :blk "objc.Object";
+        const s = g.superclassOf(d.fact) orelse break :blk "void";
+        const sidx = g.lookup(s.usr) orelse break :blk "objc.Object";
         break :blk g.refIdx(sidx);
     };
-    g.writeDeclDoc(out, "", d.c_name, d.cursor);
+    g.writeDeclDoc(out, "", d.c_name, &d.fact.avail);
     out.print("pub const {s} = opaque {{\n", .{naming.ident(g.gpa, d.zig_name)});
     out.write("    pub const Self = @This();\n");
     out.print("    pub const Super = {s};\n", .{super});
@@ -1146,7 +1097,7 @@ fn renderClass(g: *Generator, idx: u32) void {
     out.print("    pub inline fn class() *objc.Class {{\n        return objc.getClass(\"{s}\");\n    }}\n", .{d.c_name});
     writeObjectHelpers(out);
     if (d.requested) {
-        const methods = g.collectClassMethods(d.cursor);
+        const methods = g.collectClassMethods(d.fact);
         var members: std.StringHashMapUnmanaged(void) = .empty;
         g.nameMethods(methods, &members);
         for (methods) |m| g.renderMethod(out, m, &members, d.c_name);
@@ -1157,7 +1108,7 @@ fn renderClass(g: *Generator, idx: u32) void {
 fn renderProtocol(g: *Generator, idx: u32) void {
     const d = g.decls.items[idx];
     const out = &g.cur.body;
-    g.writeDeclDoc(out, "", g.concat(&.{ "@protocol ", d.c_name }), d.cursor);
+    g.writeDeclDoc(out, "", g.concat(&.{ "@protocol ", d.c_name }), &d.fact.avail);
     out.print("pub const {s} = opaque {{\n", .{naming.ident(g.gpa, d.zig_name)});
     out.write("    pub const Self = @This();\n");
     out.write("    pub const Super = void;\n");
@@ -1167,10 +1118,10 @@ fn renderProtocol(g: *Generator, idx: u32) void {
     writeObjectHelpers(out);
     if (d.requested) {
         var set: MethodSet = .{};
-        g.addMethods(&set, d.cursor, .all, null);
+        g.addMethods(&set, d.fact, .all, null);
         // Methods of the protocols this one extends (`MTLComputeCommandEncoder`
         // gets `-endEncoding` from `MTLCommandEncoder`).
-        g.addProtocolMethods(&set, d.cursor, .all, 0);
+        g.addProtocolMethods(&set, d.fact, .all, 0);
         // Class methods and initializers can't be sent to a protocol-typed
         // value; initializers show up on the conforming classes instead.
         var methods: std.ArrayList(Method) = .empty;
@@ -1215,17 +1166,15 @@ fn renderImplSignatures(g: *Generator, out: *Buf, methods: []const Method) void 
 /// `bool` for `BOOL`, `*T`/`?*T` for objects by their nullability, and no
 /// error-union transform (the `NSError **` stays a parameter).
 fn implFnType(g: *Generator, m: Method) ?[]const u8 {
-    const lib = g.lib;
-    if (lib.Cursor_isVariadic(m.cursor) != 0) return null;
+    if (m.fact.variadic) return null;
     var b: Buf = .{ .gpa = g.gpa };
     b.write("fn (");
-    const nargs: usize = @intCast(@max(0, lib.Cursor_getNumArguments(m.cursor)));
-    for (0..nargs) |i| {
-        const ty = g.classifyParam(lib.getCursorType(lib.Cursor_getArgument(m.cursor, @intCast(i))));
+    for (m.fact.params, 0..) |param, i| {
+        const t = g.classifyParam(param.type);
         if (i > 0) b.write(", ");
-        b.write(g.implType(ty) orelse return null);
+        b.write(g.implType(t) orelse return null);
     }
-    const ret = g.classify(lib.getCursorResultType(m.cursor), "Self");
+    const ret = g.classify(m.fact.result, "Self");
     b.print(") {s}", .{g.implType(ret) orelse return null});
     return b.items();
 }
@@ -1243,35 +1192,33 @@ fn implType(g: *Generator, t: Ty) ?[]const u8 {
 // ---------------------------------------------------------------------------
 // Structs, unions, enums, typedefs
 
-fn recordBody(g: *Generator, def: clang.Cursor, depth: usize) []const u8 {
-    const lib = g.lib;
-    const kw: []const u8 = if (def.kind == CK.union_decl) "extern union" else "extern struct";
+fn recordBody(g: *Generator, def: *const Facts.Decl, depth: usize) []const u8 {
+    const kw: []const u8 = if (def.is_union) "extern union" else "extern struct";
     var fields: std.ArrayList(Param) = .empty;
     var used: std.StringHashMapUnmanaged(void) = .empty;
     var opaque_layout = depth > 4;
-    for (lib.children(g.gpa, def)) |ch| {
-        if (ch.kind != CK.field_decl) continue;
-        if (lib.Cursor_isBitField(ch) != 0) {
+    for (def.fields) |ch| {
+        if (ch.bitfield) {
             opaque_layout = true;
             break;
         }
         // Flexible array members have no size of their own.
-        if (lib.getCanonicalType(lib.getCursorType(ch)).kind == TK.incomplete_array) {
+        if (g.canonicalKind(ch.type) == TK.incomplete_array) {
             opaque_layout = true;
             break;
         }
-        const field_t = lib.getCursorType(ch);
+        const field_t = ch.type;
         // Zig doesn't allow vectors in extern structs; store SIMD types
         // (`simd_float4x4`) as arrays with C's size and alignment instead.
-        const ty: Ty = if (g.vectorStorage(lib.getCanonicalType(field_t))) |storage|
-            .{ .plain = g.fmt("{s} align({d})", .{ storage, lib.Type_getAlignOf(field_t) }) }
+        const ty: Ty = if (g.vectorStorage(g.typeOf(field_t).canonical)) |storage|
+            .{ .plain = g.fmt("{s} align({d})", .{ storage, g.typeOf(field_t).alignment }) }
         else
             g.classify(field_t, "Self");
         if (ty == .unsupported or ty == .void) {
             opaque_layout = true;
             break;
         }
-        var name = naming.snake(g.gpa, lib.spelling(g.gpa, ch));
+        var name = naming.snake(g.gpa, ch.name);
         if (name.len == 0) name = g.fmt("field{d}", .{fields.items.len});
         while (used.contains(name)) name = g.concat(&.{ name, "_" });
         used.put(g.gpa, name, {}) catch oom();
@@ -1279,9 +1226,9 @@ fn recordBody(g: *Generator, def: clang.Cursor, depth: usize) []const u8 {
     }
     if (opaque_layout) {
         // Bitfields and unsupported fields: keep size and alignment only.
-        const t = lib.getCursorType(def);
-        const size = @max(lib.Type_getSizeOf(t), 0);
-        const alignment = @max(lib.Type_getAlignOf(t), 1);
+        const t = g.typeOf(def.type);
+        const size = @max(t.size, 0);
+        const alignment = @max(t.alignment, 1);
         return g.fmt("extern struct {{ _layout: [{d}]u8 align({d}) }}", .{ size, alignment });
     }
     var b: Buf = .{ .gpa = g.gpa };
@@ -1295,19 +1242,18 @@ fn recordBody(g: *Generator, def: clang.Cursor, depth: usize) []const u8 {
 
 /// For a vector type, or an array of them: the array type with the same
 /// layout (`simd_float3` is `[4]f32`, padding included).
-fn vectorStorage(g: *Generator, t: clang.Type) ?[]const u8 {
-    const lib = g.lib;
-    switch (t.kind) {
+fn vectorStorage(g: *Generator, t: TypeRef) ?[]const u8 {
+    switch (g.kindOf(t)) {
         TK.vector, TK.ext_vector => {
-            const elem_t = lib.getCanonicalType(lib.getElementType(t));
-            const elem = builtinName(elem_t.kind) orelse return null;
-            const elem_size = lib.Type_getSizeOf(elem_t);
+            const elem_t = g.typeOf(g.typeOf(t).element).canonical;
+            const elem = builtinName(g.kindOf(elem_t)) orelse return null;
+            const elem_size = g.typeOf(elem_t).size;
             if (elem_size <= 0) return null;
-            return g.fmt("[{d}]{s}", .{ @divExact(lib.Type_getSizeOf(t), elem_size), elem });
+            return g.fmt("[{d}]{s}", .{ @divExact(g.typeOf(t).size, elem_size), elem });
         },
         TK.constant_array => {
-            const inner = g.vectorStorage(lib.getCanonicalType(lib.getArrayElementType(t))) orelse return null;
-            return g.fmt("[{d}]{s}", .{ lib.getArraySize(t), inner });
+            const inner = g.vectorStorage(g.typeOf(g.typeOf(t).element).canonical) orelse return null;
+            return g.fmt("[{d}]{s}", .{ g.typeOf(t).count, inner });
         },
         else => return null,
     }
@@ -1316,47 +1262,40 @@ fn vectorStorage(g: *Generator, t: clang.Type) ?[]const u8 {
 fn renderRecord(g: *Generator, idx: u32) void {
     const d = g.decls.items[idx];
     const out = &g.cur.body;
-    const lib = g.lib;
     const name = naming.ident(g.gpa, d.zig_name);
-    const def = lib.getCursorDefinition(d.cursor);
-    g.writeDeclDoc(out, "", d.typedef_name orelse d.c_name, d.cursor);
-    if (lib.isNull(def)) {
+    g.writeDeclDoc(out, "", d.typedef_name orelse d.c_name, &d.fact.avail);
+    if (!d.fact.defined) {
         out.print("pub const {s} = opaque {{}};\n\n", .{name});
         return;
     }
-    out.print("pub const {s} = {s};\n\n", .{ name, g.recordBody(def, 0) });
+    out.print("pub const {s} = {s};\n\n", .{ name, g.recordBody(d.fact, 0) });
 }
 
-const EnumConst = struct { c_name: []const u8, value: u64, svalue: i64, cursor: clang.Cursor };
+const EnumConst = struct { c_name: []const u8, value: u64, svalue: i64, fact: *const Facts.EnumConstant };
 
-fn enumConstants(g: *Generator, def: clang.Cursor, signed: bool) []EnumConst {
+fn enumConstants(g: *Generator, def: *const Facts.Decl, signed: bool) []EnumConst {
     var list: std.ArrayList(EnumConst) = .empty;
-    for (g.lib.children(g.gpa, def)) |ch| {
-        if (ch.kind != CK.enum_constant_decl) continue;
-        if (g.lib.getCursorAvailability(ch) == .not_available) continue;
-        const sv: i64 = g.lib.getEnumConstantDeclValue(ch);
-        const uv: u64 = if (signed) @bitCast(sv) else g.lib.getEnumConstantDeclUnsignedValue(ch);
-        list.append(g.gpa, .{ .c_name = g.lib.spelling(g.gpa, ch), .value = uv, .svalue = sv, .cursor = ch }) catch oom();
+    for (def.constants) |*ch| {
+        if (ch.avail.state == .not_available) continue;
+        const sv: i64 = if (signed) @intCast(ch.value) else @bitCast(@as(u64, @intCast(ch.value)));
+        const uv: u64 = @bitCast(sv);
+        list.append(g.gpa, .{ .c_name = ch.name, .value = uv, .svalue = sv, .fact = ch }) catch oom();
     }
     return list.items;
 }
 
 fn renderEnum(g: *Generator, idx: u32) void {
     const d = g.decls.items[idx];
-    const lib = g.lib;
     const out = &g.cur.body;
-    var def = lib.getCursorDefinition(d.cursor);
-    if (lib.isNull(def)) def = d.cursor;
-    const int_t = lib.getEnumDeclIntegerType(def);
+    const def = d.fact;
+    const int_t = def.int_type;
     const int_ty = switch (g.classify(int_t, "Self")) {
         // A `bool`-based C enum: Zig enums need an integer tag; C's bool is one byte.
         .plain => |p| if (std.mem.eql(u8, p, "bool")) "u8" else p,
         else => "c_int",
     };
-    const signed = isSignedKind(lib.getCanonicalType(int_t).kind);
-    const is_options = for (lib.children(g.gpa, def)) |ch| {
-        if (ch.kind == CK.flag_enum) break !g.overrides.isPlainEnum(d.typedef_name orelse d.c_name);
-    } else false;
+    const signed = isSignedKind(g.canonicalKind(int_t));
+    const is_options = def.flag_enum and !g.overrides.isPlainEnum(d.typedef_name orelse d.c_name);
     const consts = g.enumConstants(def, signed);
     var names: std.ArrayList([]const u8) = .empty;
     for (consts) |c| names.append(g.gpa, c.c_name) catch oom();
@@ -1374,7 +1313,7 @@ fn renderEnum(g: *Generator, idx: u32) void {
         tags.append(g.gpa, naming.ident(g.gpa, t)) catch oom();
     }
     const name = naming.ident(g.gpa, d.zig_name);
-    g.writeDeclDoc(out, "", type_c_name, d.cursor);
+    g.writeDeclDoc(out, "", type_c_name, &d.fact.avail);
     if (is_options) {
         g.renderOptions(out, name, type_c_name, int_t, consts, tags.items);
         return;
@@ -1404,8 +1343,8 @@ fn renderEnum(g: *Generator, idx: u32) void {
 
 /// NS_OPTIONS -> packed struct of bools, like vulkan-zig's flags. Bit ranges
 /// listed in the overrides (`OptionField`) become typed enum fields instead.
-fn renderOptions(g: *Generator, out: *Buf, name: []const u8, type_c_name: []const u8, int_t: clang.Type, consts: []const EnumConst, tags: []const []const u8) void {
-    const bits_i = g.lib.Type_getSizeOf(int_t) * 8;
+fn renderOptions(g: *Generator, out: *Buf, name: []const u8, type_c_name: []const u8, int_t: TypeRef, consts: []const EnumConst, tags: []const []const u8) void {
+    const bits_i = g.typeOf(int_t).size * 8;
     const bits: usize = if (bits_i == 8 or bits_i == 16 or bits_i == 32 or bits_i == 64) @intCast(bits_i) else 64;
     const mask: u64 = lowBits(bits);
 
@@ -1618,9 +1557,8 @@ fn enumConstantsByName(g: *Generator, c_name: []const u8) ?[]EnumConst {
         if (d.kind != .@"enum") continue;
         const n = d.typedef_name orelse d.c_name;
         if (!std.mem.eql(u8, n, c_name) and !std.mem.eql(u8, d.c_name, c_name)) continue;
-        var def = g.lib.getCursorDefinition(d.cursor);
-        if (g.lib.isNull(def)) def = d.cursor;
-        const signed = isSignedKind(g.lib.getCanonicalType(g.lib.getEnumDeclIntegerType(def)).kind);
+        const def = d.fact;
+        const signed = isSignedKind(g.canonicalKind(def.int_type));
         return g.enumConstants(def, signed);
     }
     return null;
@@ -1664,18 +1602,17 @@ fn renderOptionFieldEnum(g: *Generator, out: *Buf, f: Overrides.OptionField, val
 
 fn renderAnonymousEnum(g: *Generator, idx: u32) void {
     const d = g.decls.items[idx];
-    const lib = g.lib;
     const out = &g.cur.body;
-    const int_t = lib.getEnumDeclIntegerType(d.cursor);
+    const int_t = d.fact.int_type;
     const int_ty = switch (g.classify(int_t, "Self")) {
         .plain => |p| p,
         else => "c_int",
     };
-    const signed = isSignedKind(lib.getCanonicalType(int_t).kind);
-    const consts = g.enumConstants(d.cursor, signed);
+    const signed = isSignedKind(g.canonicalKind(int_t));
+    const consts = g.enumConstants(d.fact, signed);
     for (consts, 0..) |c, i| {
         if (i >= d.const_names.len) break;
-        g.writeDeclDoc(out, "", c.c_name, c.cursor);
+        g.writeDeclDoc(out, "", c.c_name, &c.fact.avail);
         const cname = naming.ident(g.gpa, d.const_names[i]);
         if (signed) {
             out.print("pub const {s}: {s} = {d};\n", .{ cname, int_ty, c.svalue });
@@ -1688,13 +1625,12 @@ fn renderAnonymousEnum(g: *Generator, idx: u32) void {
 
 fn renderTypedef(g: *Generator, idx: u32) void {
     const d = g.decls.items[idx];
-    const lib = g.lib;
     const out = &g.cur.body;
     if (std.mem.eql(u8, d.c_name, "BOOL") or std.mem.eql(u8, d.c_name, "instancetype")) return;
-    const canon = lib.getCanonicalType(lib.getCursorType(d.cursor));
+    const canon = g.typeOf(g.typeOf(d.fact.type).canonical);
     // Object typedefs (`typedef NSString *NSNotificationName`) are looked through.
     if (canon.kind == TK.objc_object_pointer or canon.kind == TK.objc_id) return;
-    const ty = g.classify(lib.getTypedefDeclUnderlyingType(d.cursor), "Self");
+    const ty = g.classify(d.fact.underlying, "Self");
     const text: []const u8 = switch (ty) {
         .void => "void",
         .objc_bool => "objc.BOOL",
@@ -1705,7 +1641,7 @@ fn renderTypedef(g: *Generator, idx: u32) void {
             return;
         },
     };
-    g.writeDeclDoc(out, "", d.c_name, d.cursor);
+    g.writeDeclDoc(out, "", d.c_name, &d.fact.avail);
     out.print("pub const {s} = {s};\n\n", .{ naming.ident(g.gpa, d.zig_name), text });
 }
 
@@ -1714,26 +1650,25 @@ fn renderTypedef(g: *Generator, idx: u32) void {
 
 fn renderFunction(g: *Generator, idx: u32) void {
     const d = g.decls.items[idx];
-    const lib = g.lib;
     if (!d.requested) return;
-    if (lib.Cursor_isFunctionInlined(d.cursor) != 0) return; // no symbol to link against
+    if (d.fact.is_inline) return; // no symbol to link against
     const out = &g.cur.body;
     // `__attribute__((overloadable))` functions share a name and link under a
     // C++-mangled symbol; neither fits an `extern fn`.
-    const mangled = lib.str(g.gpa, lib.Cursor_getMangling(d.cursor));
+    const mangled = d.fact.mangled;
     if (std.mem.startsWith(u8, mangled, "_Z") or std.mem.startsWith(u8, mangled, "__Z")) {
         out.print("// skipped {s}: overloaded C function (`__attribute__((overloadable))`)\n\n", .{d.c_name});
         return;
     }
-    const ret = g.classify(lib.getCursorResultType(d.cursor), "Self");
+    const ret = g.classify(d.fact.result, "Self");
     if (ret == .unsupported) {
         out.print("// skipped {s}: unsupported return type `{s}`\n\n", .{ d.c_name, ret.unsupported });
         return;
     }
     var params: Buf = .{ .gpa = g.gpa };
-    const nargs: usize = @intCast(@max(0, lib.Cursor_getNumArguments(d.cursor)));
-    for (0..nargs) |i| {
-        const ty = g.classifyParam(lib.getCursorType(lib.Cursor_getArgument(d.cursor, @intCast(i))));
+    const nargs: usize = d.fact.params.len;
+    for (d.fact.params, 0..) |param, i| {
+        const ty = g.classifyParam(param.type);
         if (ty == .unsupported) {
             out.print("// skipped {s}: unsupported parameter type `{s}`\n\n", .{ d.c_name, ty.unsupported });
             return;
@@ -1741,37 +1676,29 @@ fn renderFunction(g: *Generator, idx: u32) void {
         if (i != 0) params.write(", ");
         params.write(g.abi(ty));
     }
-    if (lib.Cursor_isVariadic(d.cursor) != 0) params.write(if (nargs == 0) "..." else ", ...");
+    if (d.fact.variadic) params.write(if (nargs == 0) "..." else ", ...");
     const raw = naming.ident(g.gpa, d.c_name);
     g.cur.externs.print("    pub extern fn {s}({s}) callconv(.c) {s};\n", .{ raw, params.items(), g.abi(ret) });
-    g.writeDeclDoc(out, "", d.c_name, d.cursor);
+    g.writeDeclDoc(out, "", d.c_name, &d.fact.avail);
     out.print("pub const {s} = __externs.{s};\n\n", .{ naming.ident(g.gpa, d.zig_name), raw });
 }
 
 fn renderVariable(g: *Generator, idx: u32) void {
     const d = g.decls.items[idx];
-    const lib = g.lib;
     if (!d.requested) return;
     const out = &g.cur.body;
-    const t = lib.getCursorType(d.cursor);
+    const t = d.fact.type;
     const name = naming.ident(g.gpa, d.zig_name);
 
-    if (lib.Cursor_getStorageClass(d.cursor) == clang.storage_class_static) {
+    if (d.fact.storage == .static) {
         // `static const NSInteger Foo = 3;` -> a plain constant.
-        const canon = lib.getCanonicalType(t);
-        if (builtinName(canon.kind) == null or canon.kind == TK.float or canon.kind == TK.double) return;
+        const canon_kind = g.canonicalKind(t);
+        if (builtinName(canon_kind) == null or canon_kind == TK.float or canon_kind == TK.double) return;
         const ty = g.classify(t, "Self");
         if (ty != .plain) return;
-        const ev = lib.Cursor_Evaluate(d.cursor);
-        if (ev == null) return;
-        defer lib.EvalResult_dispose(ev);
-        if (lib.EvalResult_getKind(ev) != clang.eval_int) return;
-        g.writeDeclDoc(out, "", d.c_name, d.cursor);
-        if (lib.EvalResult_isUnsignedInt(ev) != 0) {
-            out.print("pub const {s}: {s} = {d};\n\n", .{ name, ty.plain, lib.EvalResult_getAsUnsigned(ev) });
-        } else {
-            out.print("pub const {s}: {s} = {d};\n\n", .{ name, ty.plain, lib.EvalResult_getAsLongLong(ev) });
-        }
+        const value = d.fact.value orelse return;
+        g.writeDeclDoc(out, "", d.c_name, &d.fact.avail);
+        out.print("pub const {s}: {s} = {d};\n\n", .{ name, ty.plain, value });
         return;
     }
 
@@ -1785,11 +1712,11 @@ fn renderVariable(g: *Generator, idx: u32) void {
         .object => |o| g.concat(&.{ if (o.nullable) "?*" else "*", o.target }),
         else => g.abi(ty),
     };
-    var cn: clang.Nullability = .invalid;
-    const is_const = lib.isConstQualifiedType(t) != 0 or lib.isConstQualifiedType(lib.desugar(t, &cn)) != 0;
+    var cn: Facts.Nullability = .invalid;
+    const is_const = g.typeOf(t).is_const or g.typeOf(g.facts.desugar(t, &cn)).is_const;
     const raw = naming.ident(g.gpa, d.c_name);
     g.cur.externs.print("    pub extern {s} {s}: {s};\n", .{ if (is_const) "const" else "var", raw, text });
-    g.writeDeclDoc(out, "", d.c_name, d.cursor);
+    g.writeDeclDoc(out, "", d.c_name, &d.fact.avail);
     out.print("pub const {s} = &__externs.{s};\n\n", .{ name, raw });
 }
 
