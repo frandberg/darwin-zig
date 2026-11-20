@@ -1,0 +1,8 @@
+// Hand-written corrections for AudioToolbox. See generator/Overrides.zig.
+.{
+    .option_fields = .{
+        // AudioUnitProperties.h: "bit positions 18,17,16 are set aside for display scales";
+        // DisplayLogarithmic (1 << 22) stays a separate flag.
+        .{ .type = "AudioUnitParameterOptions", .name = "display", .prefix = "kAudioUnitParameterFlag_Display", .only = .{ "kAudioUnitParameterFlag_DisplaySquareRoot", "kAudioUnitParameterFlag_DisplaySquared", "kAudioUnitParameterFlag_DisplayCubed", "kAudioUnitParameterFlag_DisplayCubeRoot", "kAudioUnitParameterFlag_DisplayExponential" }, .shift = 16, .bits = 3 },
+    },
+}

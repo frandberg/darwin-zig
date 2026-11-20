@@ -1,0 +1,13 @@
+// Hand-written corrections for Foundation. See generator/Overrides.zig.
+.{
+    .option_fields = .{
+        // NSString.h: ByLines = 0 ... ByDeletionClusters = 6 in the low byte; flags from 1 << 8.
+        .{ .type = "NSStringEnumerationOptions", .name = "by", .prefix = "NSStringEnumerationBy", .shift = 0, .bits = 8 },
+        // NSPointerFunctions.h: memory options (N << 0) and personalities (N << 8) are
+        // each mutually exclusive; CopyIn is 1 << 16.
+        .{ .type = "NSPointerFunctionsOptions", .name = "memory", .prefix = "NSPointerFunctions", .suffix = "Memory", .shift = 0, .bits = 8 },
+        .{ .type = "NSPointerFunctionsOptions", .name = "personality", .prefix = "NSPointerFunctions", .suffix = "Personality", .shift = 8, .bits = 8 },
+        // NSData.h: NSDataWritingFileProtectionMask = 0xf0000000, protections N << 28.
+        .{ .type = "NSDataWritingOptions", .name = "file_protection", .prefix = "NSDataWritingFileProtection", .skip = .{"NSDataWritingFileProtectionMask"}, .shift = 28, .bits = 4 },
+    },
+}

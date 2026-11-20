@@ -1,0 +1,12 @@
+// Hand-written corrections for CoreText. See generator/Overrides.zig.
+.{
+    .option_fields = .{
+        // CTFontTraits.h: kCTFontTraitClassMask = 15U << kCTFontClassMaskShift (28); the
+        // values are the CTFontStylisticClass constants.
+        .{ .type = "CTFontSymbolicTraits", .name = "class", .values_from = "CTFontStylisticClass", .prefix = "kCTFontClass", .shift = 28, .bits = 4 },
+        .{ .type = "CTFontStylisticClass", .name = "class", .prefix = "kCTFontClass", .shift = 28, .bits = 4 },
+        // CTStringAttributes.h: style in the low byte (Double = 0x09), pattern N << 8.
+        .{ .type = "CTUnderlineStyle", .name = "style", .prefix = "kCTUnderlineStyle", .shift = 0, .bits = 8 },
+        .{ .type = "CTUnderlineStyleModifiers", .name = "pattern", .prefix = "kCTUnderlinePattern", .shift = 8, .bits = 8 },
+    },
+}

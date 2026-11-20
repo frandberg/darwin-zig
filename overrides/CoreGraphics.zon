@@ -1,0 +1,12 @@
+// Hand-written corrections for CoreGraphics. See generator/Overrides.zig.
+.{
+    .option_fields = .{
+        // CGImage.h: CGBitmapInfo is CGBitmapInfoMake(alpha, component, byteOrder, pixelFormat),
+        // with kCGBitmapAlphaInfoMask = 0x1F, kCGBitmapComponentInfoMask = 0xF00,
+        // kCGBitmapByteOrderInfoMask = 0x7000, kCGBitmapPixelFormatInfoMask = 0xF0000.
+        .{ .type = "CGBitmapInfo", .name = "alpha", .values_from = "CGImageAlphaInfo", .prefix = "kCGImageAlpha", .shift = 0, .bits = 5 },
+        .{ .type = "CGBitmapInfo", .name = "component", .values_from = "CGImageComponentInfo", .prefix = "kCGImageComponent", .shift = 8, .bits = 4 },
+        .{ .type = "CGBitmapInfo", .name = "byte_order", .values_from = "CGImageByteOrderInfo", .prefix = "kCGImageByteOrder", .skip = .{"kCGImageByteOrderMask"}, .shift = 12, .bits = 3 },
+        .{ .type = "CGBitmapInfo", .name = "pixel_format", .values_from = "CGImagePixelFormatInfo", .prefix = "kCGImagePixelFormat", .skip = .{"kCGImagePixelFormatMask"}, .shift = 16, .bits = 4 },
+    },
+}

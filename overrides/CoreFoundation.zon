@@ -1,0 +1,8 @@
+// Hand-written corrections for CoreFoundation. See generator/Overrides.zig.
+.{
+    .option_fields = .{
+        // CFSocket.h: "These three types are mutually exclusive" (Read = 1, Accept = 2,
+        // Data = 3); Connect = 4 and Write = 8 are flags.
+        .{ .type = "CFSocketCallBackType", .name = "receive", .prefix = "kCFSocket", .suffix = "CallBack", .only = .{ "kCFSocketNoCallBack", "kCFSocketReadCallBack", "kCFSocketAcceptCallBack", "kCFSocketDataCallBack" }, .shift = 0, .bits = 2 },
+    },
+}

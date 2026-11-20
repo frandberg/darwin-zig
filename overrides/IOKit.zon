@@ -1,0 +1,6 @@
+// Hand-written corrections for IOKit. See generator/Overrides.zig.
+.{
+    // IOKit has no IOKit/IOKit.h; IOKitLib.h is the user-space API (it includes
+    // IOTypes.h, IOKitKeys.h, OSMessageNotification.h, ...).
+    .headers = .{"IOKit/IOKitLib.h"},
+}
