@@ -4,6 +4,10 @@
 #
 #   tools/sweep.sh OUTDIR [JOBS]
 #
+# With SWEEP_VIA_FACTS=1, each framework is generated through its facts JSON
+# (extract with --dump-facts, then generate with --from-facts), which must
+# give the same output.
+#
 # Writes OUTDIR/summary.tsv with one line per framework:
 #   framework  status  clang_errors  arm64_errors  x86_64_errors  skipped  sha256
 # `skipped` counts declarations the generator left out (`// skipped ...`), so
@@ -31,10 +35,18 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 
 cat > "$out/one.sh" <<'EOF'
 #!/bin/sh
-repo=$1; out=$2; fw=$3
+repo=$1; out=$2; fw=$3; via_facts=${SWEEP_VIA_FACTS:-0}
 dir=$out/gen/$fw; log=$out/logs/$fw
 rm -rf "$dir"; mkdir -p "$dir" "$out/logs"
-if ! "$repo/zig-out/bin/darwin-zig-generator" --overrides "$repo/overrides" --output "$dir" "$fw" > "$log.gen" 2>&1 || [ ! -f "$dir/darwin.zig" ]; then
+gen() {
+    if [ "$via_facts" = 1 ]; then
+        "$repo/zig-out/bin/darwin-zig-generator" --overrides "$repo/overrides" --dump-facts "$out/logs/$fw.facts.json" --output "$dir.direct" "$fw" &&
+            "$repo/zig-out/bin/darwin-zig-generator" --overrides "$repo/overrides" --from-facts "$out/logs/$fw.facts.json" --output "$dir"
+        status=$?; rm -rf "$dir.direct" "$out/logs/$fw.facts.json"; return $status
+    fi
+    "$repo/zig-out/bin/darwin-zig-generator" --overrides "$repo/overrides" --output "$dir" "$fw"
+}
+if ! gen > "$log.gen" 2>&1 || [ ! -f "$dir/darwin.zig" ]; then
     printf '%s\tgen_failed\t-\t-\t-\t-\t-\n' "$fw" > "$log.tsv"; exit 0
 fi
 check() {

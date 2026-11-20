@@ -12,6 +12,8 @@
 //!   --overrides DIR           hand-written corrections, one ZON file per framework
 //!   --module-cache DIR        clang module cache (default: clang's own)
 //!   --no-api-notes            don't apply the SDK's API notes
+//!   --dump-facts FILE         also write the extracted facts as JSON
+//!   --from-facts FILE         generate from facts JSON instead of parsing headers
 //!   --output DIR              where to write the .zig files (required)
 
 const std = @import("std");
@@ -19,12 +21,16 @@ const clang = @import("clang.zig");
 const Generator = @import("Generator.zig");
 const Overrides = @import("Overrides.zig");
 const Collector = @import("Collector.zig");
+const Facts = @import("facts/Facts.zig");
+const facts_json = @import("facts/json.zig");
 
 fn usage() noreturn {
     std.debug.print(
         \\usage: darwin-zig-generator [--sdk PATH] [--libclang PATH] [--target TRIPLE]
         \\                            [--platform NAME] [--clang-arg ARG]... [--overrides DIR]
-        \\                            [--module-cache DIR] [--no-api-notes] --output DIR Framework...
+        \\                            [--module-cache DIR] [--no-api-notes] [--dump-facts FILE]
+        \\                            --output DIR Framework...
+        \\       darwin-zig-generator --from-facts FILE [--overrides DIR] [--platform NAME] --output DIR
         \\
     , .{});
     std.process.exit(2);
@@ -63,6 +69,8 @@ pub fn main(init: std.process.Init) !void {
     var output: ?[]const u8 = null;
     var overrides_dir: ?[]const u8 = null;
     var module_cache: ?[]const u8 = null;
+    var dump_facts: ?[]const u8 = null;
+    var from_facts: ?[]const u8 = null;
     var api_notes = true;
     var extra: std.ArrayList([]const u8) = .empty;
     var frameworks: std.ArrayList([]const u8) = .empty;
@@ -73,7 +81,8 @@ pub fn main(init: std.process.Init) !void {
         const needs_value = std.mem.eql(u8, a, "--sdk") or std.mem.eql(u8, a, "--libclang") or
             std.mem.eql(u8, a, "--target") or std.mem.eql(u8, a, "--platform") or
             std.mem.eql(u8, a, "--clang-arg") or std.mem.eql(u8, a, "--output") or
-            std.mem.eql(u8, a, "--overrides") or std.mem.eql(u8, a, "--module-cache");
+            std.mem.eql(u8, a, "--overrides") or std.mem.eql(u8, a, "--module-cache") or
+            std.mem.eql(u8, a, "--dump-facts") or std.mem.eql(u8, a, "--from-facts");
         if (needs_value) {
             i += 1;
             if (i >= args.len) usage();
@@ -86,6 +95,8 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, a, "--output")) output = v;
             if (std.mem.eql(u8, a, "--overrides")) overrides_dir = v;
             if (std.mem.eql(u8, a, "--module-cache")) module_cache = v;
+            if (std.mem.eql(u8, a, "--dump-facts")) dump_facts = v;
+            if (std.mem.eql(u8, a, "--from-facts")) from_facts = v;
         } else if (std.mem.eql(u8, a, "--no-api-notes")) {
             api_notes = false;
         } else if (std.mem.startsWith(u8, a, "-")) {
@@ -95,42 +106,88 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     const out_dir = output orelse usage();
-    if (frameworks.items.len == 0) usage();
+    if (frameworks.items.len == 0 and from_facts == null) usage();
+    const overrides: Overrides = if (overrides_dir) |dir| try Overrides.load(gpa, io, dir) else .{};
 
-    const sdk_path = sdk orelse try run(gpa, io, &.{ "xcrun", "--sdk", "macosx", "--show-sdk-path" });
-    const lib_path = libclang_path orelse defaultLibclang(gpa, io);
+    var facts: Facts = if (from_facts) |path| blk: {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+        break :blk try facts_json.read(gpa, bytes);
+    } else try extract(gpa, io, .{
+        .frameworks = frameworks.items,
+        .overrides = &overrides,
+        .sdk = sdk,
+        .libclang = libclang_path,
+        .target = target,
+        .api_notes = api_notes,
+        .module_cache = module_cache,
+        .extra = extra.items,
+    });
+    if (dump_facts) |path| {
+        var file = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer file.close(io);
+        var buf: [64 * 1024]u8 = undefined;
+        var w = file.writer(io, &buf);
+        try facts_json.write(gpa, &facts, &w.interface);
+        try w.interface.flush();
+    }
+    const requested = if (frameworks.items.len > 0) frameworks.items else facts.header.requested;
+
+    var gen = Generator.init(gpa, &facts, &overrides, requested, platform);
+    gen.collect();
+    gen.run();
+    try gen.writeOutput(io, out_dir);
+}
+
+const ExtractOptions = struct {
+    frameworks: []const []const u8,
+    overrides: *const Overrides,
+    sdk: ?[]const u8,
+    libclang: ?[]const u8,
+    target: []const u8,
+    api_notes: bool,
+    module_cache: ?[]const u8,
+    extra: []const []const u8,
+};
+
+/// Parses the requested frameworks' headers with libclang and collects the facts.
+fn extract(gpa: std.mem.Allocator, io: std.Io, opts: ExtractOptions) !Facts {
+
+    const sdk_path = opts.sdk orelse try run(gpa, io, &.{ "xcrun", "--sdk", "macosx", "--show-sdk-path" });
+    const lib_path = opts.libclang orelse defaultLibclang(gpa, io);
 
     const lib = clang.Lib.load(lib_path) catch |err| {
         std.debug.print("could not load libclang from {s}: {s}\nPass --libclang /path/to/libclang.dylib\n", .{ lib_path, @errorName(err) });
         return err;
     };
 
-    const overrides: Overrides = if (overrides_dir) |dir| try Overrides.load(gpa, io, dir) else .{};
 
     // One translation unit that imports every requested framework.
-    var umbrella: std.ArrayList(u8) = .empty;
-    for (frameworks.items) |f| {
-        if (overrides.headers.get(f)) |headers| {
-            for (headers) |h| try umbrella.appendSlice(gpa, try std.fmt.allocPrint(gpa, "#import <{s}>\n", .{h}));
+    var imports: std.ArrayList([]const u8) = .empty;
+    for (opts.frameworks) |f| {
+        if (opts.overrides.headers.get(f)) |headers| {
+            for (headers) |h| try imports.append(gpa, h);
         } else {
-            try umbrella.appendSlice(gpa, try std.fmt.allocPrint(gpa, "#import <{s}/{s}.h>\n", .{ f, f }));
+            try imports.append(gpa, try std.fmt.allocPrint(gpa, "{s}/{s}.h", .{ f, f }));
         }
     }
 
+    var umbrella: std.ArrayList(u8) = .empty;
+    for (imports.items) |h| try umbrella.appendSlice(gpa, try std.fmt.allocPrint(gpa, "#import <{s}>\n", .{h}));
+
     var clang_args: std.ArrayList([*:0]const u8) = .empty;
-    const base_args = [_][]const u8{ "-x", "objective-c", "-target", target, "-fobjc-arc", "-Wno-everything" };
+    const base_args = [_][]const u8{ "-x", "objective-c", "-target", opts.target, "-fobjc-arc", "-Wno-everything" };
     for (base_args) |a| try clang_args.append(gpa, (try gpa.dupeSentinel(u8, a, 0)).ptr);
-    if (api_notes) {
+    if (opts.api_notes) {
         // API notes are Apple's YAML corrections next to the headers (nullability,
         // error domains, ...). Clang only applies them when importing modules.
         try clang_args.appendSlice(gpa, &.{ "-fmodules", "-fapinotes-modules" });
-        if (module_cache) |dir| try clang_args.append(gpa, (try std.fmt.allocPrintSentinel(gpa, "-fmodules-cache-path={s}", .{dir}, 0)).ptr);
+        if (opts.module_cache) |dir| try clang_args.append(gpa, (try std.fmt.allocPrintSentinel(gpa, "-fmodules-cache-path={s}", .{dir}, 0)).ptr);
     }
     if (sdk_path.len > 0) {
         try clang_args.append(gpa, "-isysroot");
         try clang_args.append(gpa, (try gpa.dupeSentinel(u8, sdk_path, 0)).ptr);
     }
-    for (extra.items) |a| try clang_args.append(gpa, (try gpa.dupeSentinel(u8, a, 0)).ptr);
+    for (opts.extra) |a| try clang_args.append(gpa, (try gpa.dupeSentinel(u8, a, 0)).ptr);
 
     var unsaved = [_]clang.UnsavedFile{.{
         .filename = Generator.umbrella_file_name,
@@ -170,16 +227,24 @@ pub fn main(init: std.process.Init) !void {
     var collector = Collector.init(gpa, &lib, Generator.umbrella_file_name);
     var facts = collector.collect(lib.getTranslationUnitCursor(tu), .{
         .clang = lib.str(gpa, lib.getClangVersion()),
-        .target = target,
-        .api_notes = api_notes,
-        .requested = frameworks.items,
+        .sdk = sdkVersion(gpa, io, sdk_path),
+        .target = opts.target,
+        .api_notes = opts.api_notes,
+        .requested = opts.frameworks,
+        .imports = imports.items,
     });
     try facts.index(gpa);
+    return facts;
 
-    var gen = Generator.init(gpa, &facts, &overrides, frameworks.items, platform);
-    gen.collect();
-    gen.run();
-    try gen.writeOutput(io, out_dir);
+}
+
+/// "macosx 26.5 (25F70)" from the SDK's SDKSettings.json, or "" if unreadable.
+fn sdkVersion(gpa: std.mem.Allocator, io: std.Io, sdk_path: []const u8) []const u8 {
+    const path = std.fs.path.join(gpa, &.{ sdk_path, "SDKSettings.json" }) catch return "";
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch return "";
+    const Settings = struct { CanonicalName: []const u8 = "", Version: []const u8 = "" };
+    const settings = std.json.parseFromSliceLeaky(Settings, gpa, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return "";
+    return std.fmt.allocPrint(gpa, "{s} {s}", .{ settings.CanonicalName, settings.Version }) catch "";
 }
 
 test {
