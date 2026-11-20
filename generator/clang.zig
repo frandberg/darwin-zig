@@ -331,6 +331,16 @@ pub const Lib = struct {
                     t = self.Type_getModifiedType(t);
                 },
                 TypeKind.elaborated => t = self.Type_getNamedType(t),
+                // Attribute macros in type position (`id foo API_AVAILABLE(...)`)
+                // are MacroQualifiedType, which libclang doesn't expose; its
+                // modified type is the type underneath.
+                TypeKind.unexposed => {
+                    const m = self.Type_getModifiedType(t);
+                    if (m.kind == TypeKind.invalid) return t;
+                    const n = self.Type_getNullability(t);
+                    if (nullability.* == .invalid and n != .invalid) nullability.* = n;
+                    t = m;
+                },
                 else => return t,
             }
         }
