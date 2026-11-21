@@ -2,6 +2,12 @@
 
 const objc = @import("objc");
 
+/// `FXSize`
+pub const FxSize = extern struct {
+    width: f64,
+    height: f64,
+};
+
 /// `FXInteger`
 pub const FxInteger = c_long;
 
@@ -12,11 +18,19 @@ pub const FxuInteger = c_ulong;
 pub const FxOptions = packed struct(u64) {
     a: bool = false,
     b: bool = false,
-    _2: u3 = 0,
-    mode_two: bool = false,
+    _2: u2 = 0,
+    mode: Mode = @enumFromInt(0),
     _6: u58 = 0,
 
+    pub const Mode = enum(u2) {
+        one = 1,
+        two = 2,
+        _,
+    };
+
     pub const none: FxOptions = @bitCast(@as(u64, 0));
+    pub const mode_one: FxOptions = .{ .mode = .one };
+    pub const mode_two: FxOptions = .{ .mode = .two };
     pub const all: FxOptions = @bitCast(@as(u64, 18446744073709551615));
 
     pub const IntType = u64;
@@ -27,28 +41,14 @@ pub const FxOptions = packed struct(u64) {
     pub inline fn fromInt(value: u64) FxOptions {
         return @bitCast(value);
     }
-    /// Every bit the SDK defines for this type.
-    pub const all_known: FxOptions = @bitCast(@as(u64, 0xffffffffffffffff));
-    /// `a | b`
-    pub inline fn merge(a: FxOptions, b: FxOptions) FxOptions {
-        return @bitCast(a.toInt() | b.toInt());
-    }
-    /// `a & b`
-    pub inline fn intersect(a: FxOptions, b: FxOptions) FxOptions {
-        return @bitCast(a.toInt() & b.toInt());
-    }
-    /// `a & ~b`
-    pub inline fn subtract(a: FxOptions, b: FxOptions) FxOptions {
-        return @bitCast(a.toInt() & ~b.toInt());
-    }
-    /// The known flags not set in `a`.
-    pub inline fn complement(a: FxOptions) FxOptions {
-        return @bitCast(~a.toInt() & all_known.toInt());
-    }
-    /// Are all flags of `b` set in `a`?
-    pub inline fn contains(a: FxOptions, b: FxOptions) bool {
-        return (a.toInt() & b.toInt()) == b.toInt();
-    }
+};
+
+/// `FXKind`
+pub const FxKind = enum(c_uint) {
+    one = 1,
+    two = 2,
+    three = 3,
+    _,
 };
 
 /// `FXSigned`
@@ -90,6 +90,9 @@ pub const fxFunction = __externs.FXFunction;
 
 /// `FXCallback`
 pub const FxCallback = fn (c_int) callconv(.c) void;
+
+/// `FXMakeSize`
+pub const fxMakeSize = __externs.FXMakeSize;
 
 /// `FXGetCallback`
 pub const fxGetCallback = __externs.FXGetCallback;
@@ -385,5 +388,6 @@ pub const FxThing = opaque {
 const __externs = struct {
     pub extern const FXExtern: c_long;
     pub extern fn FXFunction(?[*:0]const u8, c_long, ...) callconv(.c) void;
+    pub extern fn FXMakeSize(f64, f64) callconv(.c) FxSize;
     pub extern fn FXGetCallback() callconv(.c) ?*const fn () callconv(.c) void;
 };

@@ -1,9 +1,0 @@
-// Hand-written corrections for Metal. See generator/Overrides.zig.
-.{
-    .option_fields = .{
-        // MTLResource.h: MTLResource{CPUCacheMode,StorageMode,HazardTrackingMode}{Shift,Mask}
-        .{ .type = "MTLResourceOptions", .name = "cpu_cache_mode", .prefix = "MTLResourceCPUCacheMode", .shift = 0, .bits = 4 },
-        .{ .type = "MTLResourceOptions", .name = "storage_mode", .prefix = "MTLResourceStorageMode", .shift = 4, .bits = 4 },
-        .{ .type = "MTLResourceOptions", .name = "hazard_tracking_mode", .prefix = "MTLResourceHazardTrackingMode", .shift = 8, .bits = 2 },
-    },
-}

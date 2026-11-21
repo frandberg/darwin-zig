@@ -1,5 +1,0 @@
-// Hand-written corrections for the headers in /usr/include. See generator/Overrides.zig.
-.{
-    // sys/buf.h: VK_HASH_NONE = 0, SHA3_256 = 1, SHA3_384 = 2, SHA3_512 = 3.
-    .plain_enums = .{"vnode_verify_kind_t"},
-}

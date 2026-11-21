@@ -34,7 +34,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("generator/main.zig"),
             .target = b.graph.host,
             .optimize = .ReleaseSafe,
-            .imports = &.{.{ .name = "facts", .module = registry.module("facts") }},
+            .imports = &.{
+                .{ .name = "facts", .module = registry.module("facts") },
+                .{ .name = "semantics", .module = registry.module("semantics") },
+            },
         }),
     });
     b.installArtifact(generator);
@@ -115,11 +118,14 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run the generator tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
-    // Generator tests that need no SDK: the registry's fixture facts must give
-    // the committed bindings in test/expected/fixture, and those must compile.
+    // Generator tests that need no SDK: the registry's fixture facts and
+    // semantics must give the committed bindings in test/expected/fixture,
+    // and those must compile.
     const fixture_gen = b.addRunArtifact(generator);
     fixture_gen.addArg("--facts");
     fixture_gen.addFileArg(registry.path("test/expected/Fixture.facts.json"));
+    fixture_gen.addArg("--semantics");
+    fixture_gen.addDirectoryArg(registry.path("test/semantics/good"));
     fixture_gen.addArg("--output");
     const fixture_out = fixture_gen.addOutputDirectoryArg("darwin");
     const update = b.addUpdateSourceFiles();
@@ -168,8 +174,8 @@ fn addBindings(b: *std.Build, opts: GenOptions, frameworks: []const []const u8) 
     const gen = b.addRunArtifact(opts.generator);
     gen.addArg("--facts");
     gen.addFileArg(facts);
-    gen.addArg("--overrides");
-    gen.addDirectoryArg(b.path("overrides"));
+    gen.addArg("--semantics");
+    gen.addDirectoryArg(opts.semantics);
     gen.addArg("--output");
     return gen.addOutputDirectoryArg("darwin");
 }

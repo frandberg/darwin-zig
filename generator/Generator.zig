@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 const naming = @import("naming.zig");
 const Facts = @import("facts").Facts;
 const TypeRef = Facts.TypeRef;
-const Overrides = @import("Overrides.zig");
+const Semantics = @import("semantics").Semantics;
 const CK = @import("facts").kinds.CursorKind;
 const TK = @import("facts").kinds.TypeKind;
 
@@ -94,7 +94,7 @@ const Loc = struct {
 
 gpa: Allocator,
 facts: *const Facts,
-overrides: *const Overrides,
+semantics: *const Semantics,
 requested: []const []const u8,
 /// Availability platform name: "macos", "ios", ...
 platform: []const u8,
@@ -108,8 +108,8 @@ file_locs: std.AutoHashMapUnmanaged(u32, Loc) = .empty,
 queue: std.ArrayList(u32) = .empty,
 cur: *FileOut = undefined,
 
-pub fn init(gpa: Allocator, facts: *const Facts, overrides: *const Overrides, requested: []const []const u8, platform: []const u8) Generator {
-    return .{ .gpa = gpa, .facts = facts, .overrides = overrides, .requested = requested, .platform = platform };
+pub fn init(gpa: Allocator, facts: *const Facts, semantics: *const Semantics, requested: []const []const u8, platform: []const u8) Generator {
+    return .{ .gpa = gpa, .facts = facts, .semantics = semantics, .requested = requested, .platform = platform };
 }
 
 fn isRequested(g: *const Generator, framework: []const u8) bool {
@@ -196,11 +196,10 @@ fn location(g: *Generator, loc: Facts.Loc) Loc {
 }
 
 fn classifyFile(g: *Generator, file: Facts.File) Loc {
-    var framework: []const u8 = if (file.framework.len > 0) file.framework else "System";
-    // NSObject and NSInteger live in libobjc's headers but are Foundation API.
-    if (std.mem.eql(u8, file.name, "objc/NSObject.h") or std.mem.eql(u8, file.name, "objc/NSObjCRuntime.h")) framework = "Foundation";
-    // Newer SDKs declare CGRect and friends in CoreFoundation; keep them in CoreGraphics.
-    if (std.mem.endsWith(u8, file.name, "/CFCGTypes.h")) framework = "CoreGraphics";
+    // `header_owner` semantics: NSObject lives in libobjc's headers but is
+    // Foundation API; CGRect is declared in CoreFoundation but is CoreGraphics'.
+    const framework = g.semantics.headerOwner(file.name) orelse
+        if (file.framework.len > 0) file.framework else "System";
     var stem: []const u8 = std.ascii.allocLowerString(g.gpa, framework) catch oom();
     if (naming.needsEscape(stem)) stem = g.concat(&.{ "fw_", stem });
     return .{ .framework = framework, .stem = stem, .skip = false };
@@ -1293,7 +1292,7 @@ fn renderEnum(g: *Generator, idx: u32) void {
         else => "c_int",
     };
     const signed = isSignedKind(g.canonicalKind(int_t));
-    const is_options = def.flag_enum and !g.overrides.isPlainEnum(d.typedef_name orelse d.c_name);
+    const is_options = def.flag_enum and !g.semantics.isPlainEnum(d.typedef_name orelse d.c_name);
     const consts = g.enumConstants(def, signed);
     var names: std.ArrayList([]const u8) = .empty;
     for (consts) |c| names.append(g.gpa, c.c_name) catch oom();
@@ -1340,15 +1339,15 @@ fn renderEnum(g: *Generator, idx: u32) void {
 }
 
 /// NS_OPTIONS -> packed struct of bools, like vulkan-zig's flags. Bit ranges
-/// listed in the overrides (`OptionField`) become typed enum fields instead.
+/// listed in the semantics (`option_field`) become typed enum fields instead.
 fn renderOptions(g: *Generator, out: *Buf, name: []const u8, type_c_name: []const u8, int_t: TypeRef, consts: []const EnumConst, tags: []const []const u8) void {
     const bits_i = g.typeOf(int_t).size * 8;
     const bits: usize = if (bits_i == 8 or bits_i == 16 or bits_i == 32 or bits_i == 64) @intCast(bits_i) else 64;
     const mask: u64 = lowBits(bits);
 
     // Assign constants to the hand-declared bit fields, checking that the
-    // override still matches the SDK.
-    const fields = g.overrides.optionFields(g.gpa, type_c_name);
+    // entry still matches the SDK (as `apple-api validate` does).
+    const fields = g.semantics.optionFields(g.gpa, type_c_name);
     const field_of = g.gpa.alloc(?usize, consts.len) catch oom();
     @memset(field_of, null);
     // Values of `values_from` fields, from their own enums.
@@ -1358,7 +1357,7 @@ fn renderOptions(g: *Generator, out: *Buf, name: []const u8, type_c_name: []cons
         external[fi] = &.{};
         if (f.values_from.len > 0) {
             const ext = g.enumConstantsByName(f.values_from) orelse
-                overrideError("{s}.{s}: .values_from names {s}, which isn't an enum in the parsed headers", .{ type_c_name, f.name, f.values_from });
+                semanticsError("{s}.{s}: .values_from names {s}, which isn't an enum in the parsed headers", .{ type_c_name, f.name, f.values_from });
             var list: std.ArrayList(EnumConst) = .empty;
             for (ext) |c| {
                 if (optionFieldMatches(f, c.c_name)) list.append(g.gpa, c) catch oom();
@@ -1366,27 +1365,27 @@ fn renderOptions(g: *Generator, out: *Buf, name: []const u8, type_c_name: []cons
             external[fi] = list.items;
         }
         if (@as(usize, f.shift) + f.bits > bits or f.bits == 0)
-            overrideError("{s}.{s}: bits {d}..{d} don't fit in {d} bits", .{ type_c_name, f.name, f.shift, @as(usize, f.shift) + f.bits, bits });
+            semanticsError("{s}.{s}: bits {d}..{d} don't fit in {d} bits", .{ type_c_name, f.name, f.shift, @as(usize, f.shift) + f.bits, bits });
         const fmask = lowBits(f.bits) << f.shift;
-        if (fmask & field_bits != 0) overrideError("{s}.{s} overlaps another field", .{ type_c_name, f.name });
+        if (fmask & field_bits != 0) semanticsError("{s}.{s} overlaps another field", .{ type_c_name, f.name });
         field_bits |= fmask;
         var matched: usize = external[fi].len;
         for (external[fi]) |c| {
             if (c.value & mask & ~fmask != 0)
-                overrideError("{s}.{s}: {s} = 0x{x} has bits outside the field (0x{x})", .{ type_c_name, f.name, c.c_name, c.value, fmask });
+                semanticsError("{s}.{s}: {s} = 0x{x} has bits outside the field (0x{x})", .{ type_c_name, f.name, c.c_name, c.value, fmask });
         }
         if (f.values_from.len == 0) for (consts, 0..) |c, i| {
             if (!optionFieldMatches(f, c.c_name)) continue;
             if (c.value & mask & ~fmask != 0)
-                overrideError("{s}.{s}: {s} = 0x{x} has bits outside the field (0x{x}); add it to .skip or fix .shift/.bits", .{ type_c_name, f.name, c.c_name, c.value, fmask });
+                semanticsError("{s}.{s}: {s} = 0x{x} has bits outside the field (0x{x}); add it to .skip or fix .shift/.bits", .{ type_c_name, f.name, c.c_name, c.value, fmask });
             field_of[i] = fi;
             matched += 1;
         };
-        if (matched == 0) overrideError("{s}.{s}: no constant matches \"{s}...{s}\"", .{ type_c_name, f.name, f.prefix, f.suffix });
+        if (matched == 0) semanticsError("{s}.{s}: no constant matches \"{s}...{s}\"", .{ type_c_name, f.name, f.prefix, f.suffix });
         for (f.only) |n| {
             for (consts) |c| {
                 if (std.mem.eql(u8, c.c_name, n)) break;
-            } else overrideError("{s}.{s}: .only lists {s}, which isn't a constant of the type", .{ type_c_name, f.name, n });
+            } else semanticsError("{s}.{s}: .only lists {s}, which isn't a constant of the type", .{ type_c_name, f.name, n });
         }
     }
 
@@ -1495,19 +1494,19 @@ fn isListed(list: []const []const u8, s: []const u8) bool {
     return false;
 }
 
-fn overrideError(comptime format: []const u8, args: anytype) noreturn {
-    std.debug.print("error: overrides: " ++ format ++ "\n", args);
+fn semanticsError(comptime format: []const u8, args: anytype) noreturn {
+    std.debug.print("error: semantics: " ++ format ++ "\n", args);
     std.process.exit(1);
 }
 
-fn fieldIndex(fields: []const Overrides.OptionField, f: Overrides.OptionField) usize {
+fn fieldIndex(fields: []const Semantics.OptionField, f: Semantics.OptionField) usize {
     for (fields, 0..) |x, i| {
         if (x.shift == f.shift) return i;
     }
     unreachable;
 }
 
-fn fieldAt(fields: []const Overrides.OptionField, bit: usize) ?Overrides.OptionField {
+fn fieldAt(fields: []const Semantics.OptionField, bit: usize) ?Semantics.OptionField {
     for (fields) |f| {
         if (f.shift == bit) return f;
     }
@@ -1516,26 +1515,26 @@ fn fieldAt(fields: []const Overrides.OptionField, bit: usize) ?Overrides.OptionF
 
 /// The nested enum's name: `StorageMode`, or `StorageModeField` if the file
 /// already declares `StorageMode` (Zig doesn't allow the shadowing).
-fn optionFieldType(g: *Generator, f: Overrides.OptionField) []const u8 {
+fn optionFieldType(g: *Generator, f: Semantics.OptionField) []const u8 {
     const t = naming.pascal(g.gpa, f.name);
     return if (g.cur.names.contains(t)) g.concat(&.{ t, "Field" }) else t;
 }
 
 /// `MTLResourceStorageModePrivate` with prefix `MTLResourceStorageMode` -> `private`.
-fn optionFieldTag(g: *Generator, f: Overrides.OptionField, c_name: []const u8) []const u8 {
+fn optionFieldTag(g: *Generator, f: Semantics.OptionField, c_name: []const u8) []const u8 {
     var t = naming.snake(g.gpa, c_name[f.prefix.len .. c_name.len - f.suffix.len]);
     if (t.len == 0) t = "default";
     return naming.ident(g.gpa, t);
 }
 
-fn optionFieldMatches(f: Overrides.OptionField, c_name: []const u8) bool {
+fn optionFieldMatches(f: Semantics.OptionField, c_name: []const u8) bool {
     if (c_name.len < f.prefix.len + f.suffix.len) return false;
     if (!std.mem.startsWith(u8, c_name, f.prefix) or !std.mem.endsWith(u8, c_name, f.suffix)) return false;
     if (f.only.len > 0 and !isListed(f.only, c_name)) return false;
     return !isListed(f.skip, c_name);
 }
 
-fn optionFieldValue(f: Overrides.OptionField, c: EnumConst) u64 {
+fn optionFieldValue(f: Semantics.OptionField, c: EnumConst) u64 {
     return (c.value >> f.shift) & lowBits(f.bits);
 }
 
@@ -1563,7 +1562,7 @@ fn enumConstantsByName(g: *Generator, c_name: []const u8) ?[]EnumConst {
 }
 
 /// The field's tag for 0 (unset), if it has one.
-fn optionFieldDefault(g: *Generator, f: Overrides.OptionField, values: []const EnumConst) []const u8 {
+fn optionFieldDefault(g: *Generator, f: Semantics.OptionField, values: []const EnumConst) []const u8 {
     for (values) |c| {
         if (optionFieldValue(f, c) == 0) return g.concat(&.{ ".", g.optionFieldTag(f, c.c_name) });
     }
@@ -1571,7 +1570,7 @@ fn optionFieldDefault(g: *Generator, f: Overrides.OptionField, values: []const E
 }
 
 /// `pub const StorageMode = enum(u4) { shared = 0, ... };` for one field.
-fn renderOptionFieldEnum(g: *Generator, out: *Buf, f: Overrides.OptionField, values: []const EnumConst) void {
+fn renderOptionFieldEnum(g: *Generator, out: *Buf, f: Semantics.OptionField, values: []const EnumConst) void {
     out.print("\n    pub const {s} = enum(u{d}) {{\n", .{ g.optionFieldType(f), f.bits });
     var seen: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
     var used: std.StringHashMapUnmanaged(void) = .empty;

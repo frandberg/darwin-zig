@@ -1,5 +1,0 @@
-// Hand-written corrections for IOSurface. See generator/Overrides.zig.
-.{
-    // IOSurfaceTypes.h: NonVolatile = 0, Volatile = 1, Empty = 2, KeepCurrent = 3.
-    .plain_enums = .{"IOSurfacePurgeabilityState"},
-}

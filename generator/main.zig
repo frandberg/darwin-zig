@@ -1,11 +1,11 @@
 //! darwin-zig generator: turns the facts about Apple frameworks' APIs (from
 //! apple-api-registry's `apple-api extract`) into idiomatic Zig bindings.
 //!
-//!   darwin-zig-generator --facts FILE [--overrides DIR] [--platform NAME] --output DIR
+//!   darwin-zig-generator --facts FILE [--semantics DIR]... [--platform NAME] --output DIR
 //!
 //! Options:
 //!   --facts FILE              facts JSON written by `apple-api extract` (required)
-//!   --overrides DIR           hand-written corrections, one ZON file per framework
+//!   --semantics DIR           apple-api-registry semantics directory (repeatable)
 //!   --platform NAME           availability platform for docs (default: macos)
 //!   --output DIR              where to write the .zig files (required)
 //!
@@ -16,11 +16,11 @@ const std = @import("std");
 const Facts = @import("facts").Facts;
 const facts_json = @import("facts").json;
 const Generator = @import("Generator.zig");
-const Overrides = @import("Overrides.zig");
+const Semantics = @import("semantics").Semantics;
 
 fn usage() noreturn {
     std.debug.print(
-        \\usage: darwin-zig-generator --facts FILE [--overrides DIR] [--platform NAME] --output DIR
+        \\usage: darwin-zig-generator --facts FILE [--semantics DIR]... [--platform NAME] --output DIR
         \\
     , .{});
     std.process.exit(2);
@@ -32,14 +32,14 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(gpa);
     var facts_path: ?[]const u8 = null;
-    var overrides_dir: ?[]const u8 = null;
+    var semantics_dirs: std.ArrayList([]const u8) = .empty;
     var platform: []const u8 = "macos";
     var output: ?[]const u8 = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        const takes_value = for ([_][]const u8{ "--facts", "--overrides", "--platform", "--output" }) |o| {
+        const takes_value = for ([_][]const u8{ "--facts", "--semantics", "--platform", "--output" }) |o| {
             if (std.mem.eql(u8, a, o)) break true;
         } else false;
         if (!takes_value) usage();
@@ -47,16 +47,17 @@ pub fn main(init: std.process.Init) !void {
         if (i >= args.len) usage();
         const v = args[i];
         if (std.mem.eql(u8, a, "--facts")) facts_path = v;
-        if (std.mem.eql(u8, a, "--overrides")) overrides_dir = v;
+        if (std.mem.eql(u8, a, "--semantics")) try semantics_dirs.append(gpa, v);
         if (std.mem.eql(u8, a, "--platform")) platform = v;
         if (std.mem.eql(u8, a, "--output")) output = v;
     }
     const out_dir = output orelse usage();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, facts_path orelse usage(), gpa, .unlimited);
     var facts: Facts = try facts_json.read(gpa, bytes);
-    const overrides: Overrides = if (overrides_dir) |dir| try Overrides.load(gpa, io, dir) else .{};
+    // `umbrella` entries are the extractor's; the rest change the bindings.
+    const semantics = try Semantics.loadStrict(gpa, io, semantics_dirs.items, &.{ .umbrella, .header_owner, .option_field, .plain_enum });
 
-    var gen = Generator.init(gpa, &facts, &overrides, facts.header.requested, platform);
+    var gen = Generator.init(gpa, &facts, &semantics, facts.header.requested, platform);
     gen.collect();
     gen.run();
     try gen.writeOutput(io, out_dir);

@@ -28,7 +28,7 @@ dir=$out/gen/$fw; log=$out/logs/$fw
 rm -rf "$dir"; mkdir -p "$dir" "$out/logs"
 gen() {
     "$repo/zig-out/bin/apple-api" extract --semantics "$repo/zig-out/share/apple-api/semantics" --output "$log.facts.json" "$fw" &&
-        "$repo/zig-out/bin/darwin-zig-generator" --facts "$log.facts.json" --overrides "$repo/overrides" --output "$dir"
+        "$repo/zig-out/bin/darwin-zig-generator" --facts "$log.facts.json" --semantics "$repo/zig-out/share/apple-api/semantics" --output "$dir"
     status=$?; rm -f "$log.facts.json"; return $status
 }
 if ! gen > "$log.gen" 2>&1 || [ ! -f "$dir/darwin.zig" ]; then

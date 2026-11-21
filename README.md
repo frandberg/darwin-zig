@@ -58,7 +58,7 @@ In this repo:
 | `zig build gen` | Generates the bindings into `zig-out/darwin/` so you can read them |
 | `zig build run-window` | Runs `examples/window.zig` (AppKit window + delegate) |
 | `zig build run-metal` | Runs `examples/metal_compute.zig` (adds two arrays on the GPU and checks the result) |
-| `zig build test` | Naming unit tests, and bindings for apple-api-registry's fixture facts compared with `test/expected/fixture` and type-checked (no SDK needed) |
+| `zig build test` | Naming unit tests, and bindings for apple-api-registry's fixture facts and semantics compared with `test/expected/fixture` and type-checked (no SDK needed) |
 | `zig build update-fixtures` | Regenerates `test/expected/fixture` after an intended output change |
 | `tools/golden.sh DIR Framework...` | Generates bindings and a SHA-256 manifest, to check that a change keeps the output identical |
 | `tools/sweep.sh DIR` | Generates and type-checks every framework in the SDK for arm64 and x86_64, and counts skipped declarations |
@@ -71,6 +71,7 @@ In this repo:
    **facts**: every declaration and type, as JSON. darwin-zig depends on the
    registry (`build.zig.zon`) and runs it at build time; `--semantics`
    passes the registry's hand-written entries, such as IOKit's headers.
+   The generator gets the same semantics (see [Semantics](#semantics)).
 2. **Collect.** The generator (`generator/`, no libclang) reads the facts,
    records which framework each declaration comes from (by header), and
    merges categories into their classes.
@@ -95,7 +96,7 @@ In this repo:
 | trailing `NSError **` + `BOOL`/object return (Swift's `throws` rule) | `objc.Error!void` / `objc.Error!*T`; details via `objc.lastError(foundation.Error)`. `NS_SWIFT_NOTHROW` methods are left alone. The `error:` piece is dropped from the name, and `fooAndReturnError:` becomes `foo` unless that name is taken |
 | `NS_ENUM` | non-exhaustive `enum(T)` with stripped tag names (`.buffered`) |
 | `NS_OPTIONS` | `packed struct` of `bool`s (`.{ .titled = true }`) as in vulkan-zig, with `toInt/fromInt/merge/intersect/subtract/complement/contains`, `IntType` and `all_known` |
-| `NS_OPTIONS` with small enums packed into bit ranges (listed in `overrides/`) | typed enum fields: `.{ .storage_mode = .private }`, `.{ .by = .words, .reverse = true }`; the old constant names still work |
+| `NS_OPTIONS` with small enums packed into bit ranges (`option_field` semantics) | typed enum fields: `.{ .storage_mode = .private }`, `.{ .by = .words, .reverse = true }`; the old constant names still work |
 | anonymous enums | `pub const utf8_string_encoding: usize = 4;` |
 | structs | `extern struct` with snake_case fields (bitfield structs keep size/alignment only) |
 | `typedef CGRect NSRect` | `pub const Rect = coregraphics.Rect;` |
@@ -142,40 +143,45 @@ non-optional here too (in AppKit, 2,800 fewer optional return values).
 `apple-api extract --no-api-notes` turns this off; `--module-cache DIR`
 picks clang's module cache (default: clang's own).
 
-## Overrides
+## Semantics
 
 Some things the headers don't say reliably. vulkan-zig gets them from the
-Vulkan registry; here they're written by hand, one ZON file per framework in
-`overrides/` (`overrides/Metal.zon`). The generator uses an entry instead of
-its own guess wherever one applies. The format is documented in
-`generator/Overrides.zig`. Currently it supports:
+Vulkan registry; here they come from
+[apple-api-registry](../apple-api-registry)'s hand-written **semantics**,
+one JSON file per framework (`semantics/Metal.json`), each entry with
+evidence that points at the header that justifies it. The generator uses an
+entry instead of its own guess wherever one applies, and fails on kinds it
+doesn't know. It uses:
 
-- **`option_fields`**: a small enum packed into a range of bits of an
+- **`option_field`**: a small enum packed into a range of bits of an
   option set, like the storage mode in bits 4-7 of `MTLResourceOptions`:
-  ```zig
-  .{ .type = "MTLResourceOptions", .name = "storage_mode", .prefix = "MTLResourceStorageMode", .shift = 4, .bits = 4 },
+  ```json
+  {"kind":"option_field","type":"MTLResourceOptions","name":"storage_mode","prefix":"MTLResourceStorageMode","shift":4,"bits":4,"evidence":[{"header":"Metal/MTLResource.h","symbols":["MTLResourceStorageModeShift","MTLResourceStorageModeMask"]}]}
   ```
   Values are the constants matching `prefix`/`suffix` (or `only`), or the
   constants of another enum (`values_from`, as in `CGBitmapInfo`).
-- **`plain_enums`**: types declared as option sets that are really a single
+- **`plain_enum`**: types declared as option sets that are really a single
   value (`SecPadding`).
+- **`header_owner`**: headers whose declarations belong to another
+  framework (`objc/NSObject.h` is Foundation, `CoreFoundation/CFCGTypes.h`
+  is CoreGraphics).
 
-Entries are checked against the SDK on every generation: a constant outside
-its field's bits, overlapping fields or a prefix that matches nothing stops
-the build with a message, so an SDK update can't silently make them wrong.
+`apple-api validate` checks every entry against the SDK (a constant outside
+its field's bits, overlapping fields, a prefix that matches nothing, an
+entry no longer needed, evidence that isn't in the header), and the
+generator repeats the option-field checks, so an SDK update can't silently
+make them wrong. `--semantics DIR` can be given more than once to add your
+own.
 
 Every option set in the macOS SDK has been reviewed: 610 sets, of which the 55
 that looked suspicious (multi-bit values, masks, shifted values) were checked
 against their headers. Entries were needed for 18 of them; the rest are
 ordinary flags whose extra constants are masks or combinations.
 
-To add a kind of correction (method renames, nullability fixes, ...), add a
-field with a default to `Overrides.File` and look it up in the generator.
-
 ## Known gaps / next steps
 
-- **More overrides**: method renames, wrong nullability, pointer parameters
-  that are really slices.
+- **More semantics**: pointer parameters that are really slices (next), method
+  renames, wrong nullability.
 - **Generics**: `NSArray<NSString *>` is just `*foundation.Array` for now.
 - **Variadic methods** (`stringWithFormat:`) are skipped.
 - **C pointers** are `*T`, except `const` pointers to numbers (`[*]const T`)

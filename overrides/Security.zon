@@ -1,5 +1,0 @@
-// Hand-written corrections for Security. See generator/Overrides.zig.
-.{
-    // SecKey.h: one padding per call (PKCS1 = 1, OAEP = 2, PKCS1SHA1 = 0x8002, ...).
-    .plain_enums = .{"SecPadding"},
-}
