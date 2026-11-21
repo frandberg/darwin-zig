@@ -26,6 +26,9 @@ jobs:
       - name: Build the examples
         working-directory: darwin-zig
         run: zig build -Dframeworks=Foundation -Dframeworks=AppKit -Dframeworks=Metal install
+      - name: Call Foundation and Metal through the bindings
+        working-directory: darwin-zig
+        run: zig build test-runtime
 
   # Pull requests must not change the generated bindings unless labeled.
   golden:

@@ -48,9 +48,9 @@ pub fn main() !void {
         x.* = @floatFromInt(i);
         y.* = @floatFromInt(2 * i);
     }
-    const a_buf = device.newBufferWithBytesLengthOptions(&a, @sizeOf(@TypeOf(a)), .storage_mode_shared) orelse return error.OutOfMemory;
+    const a_buf = device.newBufferWithBytesLengthOptions(std.mem.asBytes(&a), .storage_mode_shared) orelse return error.OutOfMemory;
     defer a_buf.release();
-    const b_buf = device.newBufferWithBytesLengthOptions(&b, @sizeOf(@TypeOf(b)), .storage_mode_shared) orelse return error.OutOfMemory;
+    const b_buf = device.newBufferWithBytesLengthOptions(std.mem.asBytes(&b), .storage_mode_shared) orelse return error.OutOfMemory;
     defer b_buf.release();
     const out_buf = device.newBufferWithLengthOptions(@sizeOf(@TypeOf(a)), .storage_mode_shared) orelse return error.OutOfMemory;
     defer out_buf.release();

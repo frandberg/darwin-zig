@@ -58,6 +58,7 @@ In this repo:
 | `zig build gen` | Generates the bindings into `zig-out/darwin/` so you can read them |
 | `zig build run-window` | Runs `examples/window.zig` (AppKit window + delegate) |
 | `zig build run-metal` | Runs `examples/metal_compute.zig` (adds two arrays on the GPU and checks the result) |
+| `zig build test-runtime` | Calls Foundation and Metal through slice parameters (`examples/runtime_test.zig`) |
 | `zig build test` | Naming unit tests, and bindings for apple-api-registry's fixture facts and semantics compared with `test/expected/fixture` and type-checked (no SDK needed) |
 | `zig build update-fixtures` | Regenerates `test/expected/fixture` after an intended output change |
 | `tools/golden.sh DIR Framework...` | Generates bindings and a SHA-256 manifest, to check that a change keeps the output identical |
@@ -106,6 +107,7 @@ In this repo:
 | blocks | `*const objc.Block(fn (Args…) Ret)` |
 | `id<Protocol>` | the protocol type, with its methods and those of the protocols it extends callable |
 | `@protocol` (implementing it) | `Proto.Methods.x` holds each method's selector and expected `fn` type; `Proto.implement(.x, f)` checks `f` against it |
+| pointer + length parameters (`slice` semantics): `-[NSData initWithBytes:length:]`, `CGContextFillRects(c, rects, count)` | one Zig slice per pointer: `Data.initWithBytesLength(bytes)`, `cgContextFillRects(c, rects)`; pointers that share a length must have the same `.len` (checked) |
 | `id`, generics (`ObjectType`) | `*objc.Object`; use `objc.cast(T, obj)` for a checked downcast |
 
 Method names are the selector pieces joined in camelCase, so you can find
@@ -165,6 +167,21 @@ doesn't know. It uses:
 - **`header_owner`**: headers whose declarations belong to another
   framework (`objc/NSObject.h` is Foundation, `CoreFoundation/CFCGTypes.h`
   is CoreGraphics).
+- **`slice`**: pointer parameters whose length is another parameter. The
+  pointers become Zig slices and the length parameter disappears:
+  ```json
+  {"kind":"slice","method":"-[MTLDevice newBufferWithBytes:length:options:]","pointers":["pointer"],"length":"length","unit":"bytes"}
+  ```
+  ```zig
+  const buffer = device.newBufferWithBytesLengthOptions(std.mem.asBytes(&values), .storage_mode_shared);
+  ```
+  A `void *` takes `[]const u8` (`unit: bytes`); a typed pointer takes
+  `[]const T`, or `[]T` when the callee writes to it. An entry for a method
+  applies to every class that inherits or redeclares it and every class
+  adopting the protocol that declares it. C functions with entries get a
+  `pub fn` wrapper. Every candidate in Foundation, Metal and CoreGraphics
+  has been reviewed (`not_slice` records the rejected ones, such as the
+  `NoCopy` initializers, which keep the pointer).
 
 `apple-api validate` checks every entry against the SDK (a constant outside
 its field's bits, overlapping fields, a prefix that matches nothing, an
@@ -180,12 +197,15 @@ ordinary flags whose extra constants are masks or combinations.
 
 ## Known gaps / next steps
 
-- **More semantics**: pointer parameters that are really slices (next), method
-  renames, wrong nullability.
+- **More semantics**: slices for the frameworks not yet reviewed
+  (`apple-api review slices --unreviewed AppKit`), the `NSRange` shape
+  (`setBuffers:offsets:withRange:`), method renames, wrong nullability.
 - **Generics**: `NSArray<NSString *>` is just `*foundation.Array` for now.
 - **Variadic methods** (`stringWithFormat:`) are skipped.
-- **C pointers** are `*T`, except `const` pointers to numbers (`[*]const T`)
-  and C strings (`[*:0]const u8`). There's no length information.
+- **C pointers** without a `slice` entry are `*T`, except `const` pointers to
+  numbers (`[*]const T`) and C strings (`[*:0]const u8`).
+- **Method names** still spell out the length (`newBufferWithBytesLengthOptions`
+  takes no length); they follow the selector.
 - **Swift-only frameworks** (SwiftUI, … 72 in the macOS SDK) are out of scope,
   as are DriverKit (C++) and Tk (needs X11 headers).
 - iOS should mostly work with `-Dclang-target=arm64-apple-ios17.0`, but it's untested.

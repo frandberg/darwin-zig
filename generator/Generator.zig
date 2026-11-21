@@ -107,6 +107,9 @@ files: std.StringArrayHashMapUnmanaged(*FileOut) = .empty,
 file_locs: std.AutoHashMapUnmanaged(u32, Loc) = .empty,
 queue: std.ArrayList(u32) = .empty,
 cur: *FileOut = undefined,
+/// The class, category or protocol each method is declared in.
+method_owner: std.AutoHashMapUnmanaged(*const Facts.Method, *const Facts.Decl) = .empty,
+ancestry: std.AutoHashMapUnmanaged(*const Facts.Decl, []const []const u8) = .empty,
 
 pub fn init(gpa: Allocator, facts: *const Facts, semantics: *const Semantics, requested: []const []const u8, platform: []const u8) Generator {
     return .{ .gpa = gpa, .facts = facts, .semantics = semantics, .requested = requested, .platform = platform };
@@ -863,6 +866,155 @@ fn isErrorTransform(g: *Generator, m: Method) bool {
     return m.fact.swift_error.len == 0;
 }
 
+// ---------------------------------------------------------------------------
+// Pointer + length parameters (`slice` semantics)
+
+/// What a C parameter becomes when it's part of a slice.
+const SliceRole = union(enum) {
+    none,
+    /// One of the slice's pointers, taken as a Zig slice.
+    pointer: SlicePointer,
+    /// The length, computed from the slices of `group`.
+    length: usize,
+};
+
+const SlicePointer = struct {
+    /// Zig element type: "f64", "Point", "u8" for `void *`.
+    elem: []const u8,
+    mutable: bool,
+    optional: bool,
+    group: usize,
+};
+
+/// The slices of a method, looked up by the method's declaring container,
+/// then its superclasses and protocols.
+fn methodSlices(g: *Generator, m: Method) []const Semantics.Slice {
+    if (g.method_owner.count() == 0) {
+        for (g.facts.decls) |*d| for (d.methods) |*fm| g.method_owner.put(g.gpa, fm, d) catch oom();
+    }
+    const owner = g.method_owner.get(m.fact) orelse return &.{};
+    const gop = g.ancestry.getOrPut(g.gpa, owner) catch oom();
+    if (!gop.found_existing) gop.value_ptr.* = g.facts.ancestry(g.gpa, owner);
+    for (gop.value_ptr.*) |name| {
+        const found = g.semantics.slices(g.gpa, Semantics.methodKey(g.gpa, m.is_class, name, m.selector));
+        if (found.len > 0) return found;
+    }
+    return &.{};
+}
+
+/// The pointee of a pointer (or array) parameter, keeping typedef names.
+fn slicePointee(g: *Generator, t_in: TypeRef) ?TypeRef {
+    var n: Facts.Nullability = .invalid;
+    var t = g.facts.desugar(t_in, &n);
+    var guard: usize = 0;
+    while (g.kindOf(t) == TK.typedef and guard < 16) : (guard += 1) t = g.facts.desugar(g.typeOf(t).underlying, &n);
+    return switch (g.kindOf(t)) {
+        TK.pointer => g.typeOf(t).pointee,
+        TK.constant_array, TK.incomplete_array => g.typeOf(t).element,
+        else => null,
+    };
+}
+
+/// Works out the role of each parameter in `params` from `slices`. `what`
+/// names the method or function for errors.
+fn planSlices(g: *Generator, params: []const Facts.Param, slices: []const Semantics.Slice, what: []const u8) []SliceRole {
+    const roles = g.gpa.alloc(SliceRole, params.len) catch oom();
+    @memset(roles, .none);
+    for (slices, 0..) |sl, group| {
+        const li = paramIndex(params, sl.length) orelse
+            semanticsError("slice {s}: no parameter {s}", .{ what, sl.length });
+        roles[li] = .{ .length = group };
+        for (sl.pointers) |pname| {
+            const pi = paramIndex(params, pname) orelse
+                semanticsError("slice {s}: no parameter {s}", .{ what, pname });
+            const pointee = g.slicePointee(params[pi].type) orelse
+                semanticsError("slice {s}: {s} isn't a pointer", .{ what, pname });
+            var elem: []const u8 = "u8";
+            if (g.canonicalKind(pointee) != TK.void_type) {
+                const ty = g.classify(pointee, "Self");
+                if (ty == .unsupported or ty == .void) semanticsError("slice {s}: unsupported element type of {s}", .{ what, pname });
+                elem = g.abi(ty);
+            }
+            var n: Facts.Nullability = .invalid;
+            _ = g.facts.desugar(params[pi].type, &n);
+            var pn: Facts.Nullability = .invalid;
+            const is_const = g.typeOf(pointee).is_const or g.typeOf(g.facts.desugar(pointee, &pn)).is_const or
+                g.typeOf(g.typeOf(pointee).canonical).is_const;
+            roles[pi] = .{ .pointer = .{ .elem = elem, .mutable = !is_const, .optional = n == .nullable, .group = group } };
+        }
+    }
+    return roles;
+}
+
+fn paramIndex(params: []const Facts.Param, name: []const u8) ?usize {
+    for (params, 0..) |p, i| if (std.mem.eql(u8, p.name, name)) return i;
+    return null;
+}
+
+/// `[]const f64`, `?[]u8`.
+fn sliceType(g: *Generator, p: SlicePointer) []const u8 {
+    return g.concat(&.{ if (p.optional) "?[]" else "[]", if (p.mutable) "" else "const ", p.elem });
+}
+
+/// `const _len0: usize = ...;` for each group, from the Zig parameter names
+/// of its pointers (`names[i]` for C parameter `i`).
+fn writeSliceLengths(g: *Generator, out: *Buf, indent: []const u8, roles: []const SliceRole, names: []const []const u8, groups: usize) void {
+    for (0..groups) |group| {
+        var members: std.ArrayList([]const u8) = .empty;
+        var single_required = false;
+        for (roles, names) |r, n| switch (r) {
+            .pointer => |p| if (p.group == group) {
+                members.append(g.gpa, n) catch oom();
+                single_required = !p.optional;
+            },
+            else => {},
+        };
+        if (members.items.len == 1 and single_required) {
+            out.print("{s}const _len{d}: usize = {s}.len;\n", .{ indent, group, members.items[0] });
+        } else {
+            out.print("{s}const _len{d}: usize = objc.sliceLen(.{{ {s} }});\n", .{ indent, group, std.mem.join(g.gpa, ", ", members.items) catch oom() });
+        }
+    }
+}
+
+/// The C argument for a parameter that is part of a slice.
+fn sliceArg(g: *Generator, role: SliceRole, name: []const u8, slices: []const Semantics.Slice, roles: []const SliceRole) []const u8 {
+    switch (role) {
+        // The ABI signature's pointer type doesn't always keep C's `const`
+        // (`const id []`), so cast it away; C gets the same address.
+        .pointer => |p| return if (p.optional)
+            g.fmt("if ({s}) |_s| @ptrCast(@constCast(_s.ptr)) else null", .{name})
+        else
+            g.fmt("@ptrCast(@constCast({s}.ptr))", .{name}),
+        .length => |group| {
+            // Bytes of a typed pointer: scale by the element size.
+            if (slices[group].unit == .bytes) for (roles) |r| switch (r) {
+                .pointer => |p| if (p.group == group and !std.mem.eql(u8, p.elem, "u8"))
+                    return g.fmt("@intCast(_len{d} * @sizeOf({s}))", .{ group, p.elem }),
+                else => {},
+            };
+            return g.fmt("@intCast(_len{d})", .{group});
+        },
+        .none => unreachable,
+    }
+}
+
+/// Doc lines for a method or function with slices.
+fn writeSliceDocs(g: *Generator, out: *Buf, indent: []const u8, slices: []const Semantics.Slice, roles: []const SliceRole, names: []const []const u8) void {
+    for (slices, 0..) |sl, group| {
+        var members: std.ArrayList([]const u8) = .empty;
+        for (roles, names) |r, n| switch (r) {
+            .pointer => |p| if (p.group == group) members.append(g.gpa, g.concat(&.{ "`", n, "`" })) catch oom(),
+            else => {},
+        };
+        // "`a`", "`a` and `b`", "`a`, `b` and `c`"
+        const items = members.items;
+        const list = if (items.len < 2) items[0] else g.concat(&.{ std.mem.join(g.gpa, ", ", items[0 .. items.len - 1]) catch oom(), " and ", items[items.len - 1] });
+        if (members.items.len > 1) out.print("{s}/// {s} must have the same length (C `{s}`).\n", .{ indent, list, sl.length });
+        if (sl.role == .capacity) out.print("{s}/// Writes up to `.len` elements into {s}.\n", .{ indent, list });
+    }
+}
+
 const reserved_members = [_][]const u8{ "Self", "Super", "objc_name", "objc_kind", "class", "protocol", "as", "retain", "release", "autorelease", "self", "implement", "Methods" };
 
 /// Picks Zig names for the methods of one container.
@@ -909,7 +1061,7 @@ fn paramName(g: *Generator, raw: []const u8, index: usize, members: *const std.S
     return name;
 }
 
-const Param = struct { name: []const u8, ty: Ty };
+const Param = struct { name: []const u8, ty: Ty, role: SliceRole = .none };
 
 fn errorTarget(g: *Generator, arg: Facts.Param) []const u8 {
     var n: Facts.Nullability = .invalid;
@@ -936,6 +1088,11 @@ fn renderMethod(g: *Generator, out: *Buf, m: Method, members: *const std.StringH
     const nparams = if (m.error_transform) nargs - 1 else nargs;
     var params: std.ArrayList(Param) = .empty;
     var used: std.StringHashMapUnmanaged(void) = .empty;
+    const slices = g.methodSlices(m);
+    const roles: []const SliceRole = if (slices.len > 0)
+        g.planSlices(m.fact.params[0..nparams], slices, Semantics.methodKey(g.gpa, m.is_class, owner_c_name, m.selector))
+    else
+        &.{};
     for (0..nparams) |i| {
         const a = m.fact.params[i];
         const ty = g.classifyParam(a.type);
@@ -945,8 +1102,10 @@ fn renderMethod(g: *Generator, out: *Buf, m: Method, members: *const std.StringH
         }
         if (ty == .void) return;
         const pname = g.paramName(a.name, i, members, &used);
-        params.append(g.gpa, .{ .name = naming.ident(g.gpa, pname), .ty = ty }) catch oom();
+        params.append(g.gpa, .{ .name = naming.ident(g.gpa, pname), .ty = ty, .role = if (roles.len > 0) roles[i] else .none }) catch oom();
     }
+    var names: std.ArrayList([]const u8) = .empty;
+    for (params.items) |p| names.append(g.gpa, p.name) catch oom();
     const err_target = if (m.error_transform)
         g.errorTarget(m.fact.params[nargs - 1])
     else
@@ -966,6 +1125,7 @@ fn renderMethod(g: *Generator, out: *Buf, m: Method, members: *const std.StringH
     if (m.static_init) out.write("    /// Allocates and initializes a new instance (`[[Self alloc] init...]`).\n");
     if (m.error_transform) out.write("    /// On failure returns `error.NSError`; see `objc.lastError`.\n");
     if (m.optional) out.write("    /// Optional protocol method: the object may not implement it.\n");
+    if (slices.len > 0) g.writeSliceDocs(out, "    ", slices, roles, names.items);
 
     // Signature.
     const is_static = m.is_class or m.static_init;
@@ -976,8 +1136,13 @@ fn renderMethod(g: *Generator, out: *Buf, m: Method, members: *const std.StringH
         first = false;
     }
     for (params.items) |p| {
+        if (p.role == .length) continue;
         if (!first) out.write(", ");
         first = false;
+        if (p.role == .pointer) {
+            out.print("{s}: {s}", .{ p.name, g.sliceType(p.role.pointer) });
+            continue;
+        }
         const ty: []const u8 = switch (p.ty) {
             .objc_bool => "bool",
             .object => "anytype",
@@ -1013,6 +1178,7 @@ fn renderMethod(g: *Generator, out: *Buf, m: Method, members: *const std.StringH
             else => {},
         }
     }
+    if (slices.len > 0) g.writeSliceLengths(out, "        ", roles, names.items, slices.len);
     // The exact C signature of this message send.
     const ret_abi = g.abi(ret);
     out.write("        const _send: *const fn (");
@@ -1027,6 +1193,10 @@ fn renderMethod(g: *Generator, out: *Buf, m: Method, members: *const std.StringH
     const receiver: []const u8 = if (m.is_class) "Self.class()" else if (m.static_init) "objc.alloc(Self)" else "self";
     call.print("_send({s}, objc.sel(\"{s}\")", .{ receiver, m.selector });
     for (params.items, 0..) |p, i| {
+        if (p.role != .none) {
+            call.print(", {s}", .{g.sliceArg(p.role, p.name, slices, roles)});
+            continue;
+        }
         switch (p.ty) {
             .objc_bool => call.print(", objc.toBOOL({s})", .{p.name}),
             .object => |o| if (o.is_string)
@@ -1677,7 +1847,41 @@ fn renderFunction(g: *Generator, idx: u32) void {
     const raw = naming.ident(g.gpa, d.c_name);
     g.cur.externs.print("    pub extern fn {s}({s}) callconv(.c) {s};\n", .{ raw, params.items(), g.abi(ret) });
     g.writeDeclDoc(out, "", d.c_name, &d.fact.avail);
+    const slices = g.semantics.slices(g.gpa, d.c_name);
+    if (slices.len > 0 and !d.fact.variadic) {
+        g.renderSliceWrapper(out, d, slices, raw, ret);
+        return;
+    }
     out.print("pub const {s} = __externs.{s};\n\n", .{ naming.ident(g.gpa, d.zig_name), raw });
+}
+
+/// `pub fn cgContextFillRects(c: ?*Context, rects: []const Rect) void`,
+/// calling the extern with each slice's pointer and length.
+fn renderSliceWrapper(g: *Generator, out: *Buf, d: Decl, slices: []const Semantics.Slice, raw: []const u8, ret: Ty) void {
+    const ps = d.fact.params;
+    const roles = g.planSlices(ps, slices, d.c_name);
+    var names: std.ArrayList([]const u8) = .empty;
+    var used: std.StringHashMapUnmanaged(void) = .empty;
+    const no_members: std.StringHashMapUnmanaged(void) = .empty;
+    for (ps, 0..) |p, i| names.append(g.gpa, naming.ident(g.gpa, g.paramName(p.name, i, &no_members, &used))) catch oom();
+    g.writeSliceDocs(out, "", slices, roles, names.items);
+    out.print("pub fn {s}(", .{naming.ident(g.gpa, d.zig_name)});
+    var first = true;
+    for (ps, roles, names.items) |p, r, n| {
+        if (r == .length) continue;
+        if (!first) out.write(", ");
+        first = false;
+        const ty = if (r == .pointer) g.sliceType(r.pointer) else g.abi(g.classifyParam(p.type));
+        out.print("{s}: {s}", .{ n, ty });
+    }
+    out.print(") {s} {{\n", .{g.abi(ret)});
+    g.writeSliceLengths(out, "    ", roles, names.items, slices.len);
+    out.print("    return __externs.{s}(", .{raw});
+    for (roles, names.items, 0..) |r, n, i| {
+        if (i != 0) out.write(", ");
+        out.write(if (r == .none) n else g.sliceArg(r, n, slices, roles));
+    }
+    out.write(");\n}\n\n");
 }
 
 fn renderVariable(g: *Generator, idx: u32) void {

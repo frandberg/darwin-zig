@@ -107,6 +107,18 @@ pub fn build(b: *std.Build) void {
         b.step(e.step, e.desc).dependOn(&b.addRunArtifact(exe).step);
     }
 
+    // Calls real APIs through slice parameters (needs the SDK and, for one
+    // test, a Metal device).
+    const runtime_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/runtime_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "darwin", .module = example_darwin }},
+        }),
+    });
+    b.step("test-runtime", "Call Foundation and Metal through the generated bindings").dependOn(&b.addRunArtifact(runtime_tests).step);
+
     // Unit tests for the generator's naming rules.
     const tests = b.addTest(.{
         .root_module = b.createModule(.{

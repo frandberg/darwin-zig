@@ -94,6 +94,24 @@ pub const FxCallback = fn (c_int) callconv(.c) void;
 /// `FXMakeSize`
 pub const fxMakeSize = __externs.FXMakeSize;
 
+/// `FXFillPoints`
+pub fn fxFillPoints(points: []FxPoint) void {
+    const _len0: usize = points.len;
+    return __externs.FXFillPoints(@ptrCast(@constCast(points.ptr)), @intCast(_len0));
+}
+
+/// `FXHashBytes`
+pub fn fxHashBytes(bytes: []const u8, digest: ?*[32]u8) void {
+    const _len0: usize = bytes.len;
+    return __externs.FXHashBytes(@ptrCast(@constCast(bytes.ptr)), @intCast(_len0), digest);
+}
+
+/// `FXSum`
+pub fn fxSum(origin: ?*const FxSize, values: []const f64) f64 {
+    const _len0: usize = values.len;
+    return __externs.FXSum(origin, @ptrCast(@constCast(values.ptr)), @intCast(_len0));
+}
+
 /// `FXGetCallback`
 pub const fxGetCallback = __externs.FXGetCallback;
 
@@ -310,6 +328,29 @@ pub const FxThing = opaque {
         _send(self, objc.sel("block:"), handler);
     }
 
+    /// `-[FXThing setXs:ys:count:]`
+    /// `xs` and `ys` must have the same length (C `count`).
+    pub fn setXsYsCount(self: *Self, xs: []const f64, ys: ?[]const f64) void {
+        const _len0: usize = objc.sliceLen(.{ xs, ys });
+        const _send: *const fn (*Self, objc.SEL, [*]const f64, ?[*]const f64, c_ulong) callconv(.c) void = @ptrCast(objc.msgSendFn(void));
+        _send(self, objc.sel("setXs:ys:count:"), @ptrCast(@constCast(xs.ptr)), if (ys) |_s| @ptrCast(@constCast(_s.ptr)) else null, @intCast(_len0));
+    }
+
+    /// `-[FXThing getName:maxLength:]`
+    /// Writes up to `.len` elements into `buffer`.
+    pub fn getNameMaxLength(self: *Self, buffer: []u8) c_ulong {
+        const _len0: usize = buffer.len;
+        const _send: *const fn (*Self, objc.SEL, *u8, c_ulong) callconv(.c) c_ulong = @ptrCast(objc.msgSendFn(c_ulong));
+        const _ret = _send(self, objc.sel("getName:maxLength:"), @ptrCast(@constCast(buffer.ptr)), @intCast(_len0));
+        return _ret;
+    }
+
+    /// `-[FXThing moveTo:index:]`
+    pub fn moveToIndex(self: *Self, point: *FxPoint, size: c_ulong) void {
+        const _send: *const fn (*Self, objc.SEL, *FxPoint, c_ulong) callconv(.c) void = @ptrCast(objc.msgSendFn(void));
+        _send(self, objc.sel("moveTo:index:"), point, size);
+    }
+
     /// `-[FXThing innerPointer]`
     pub fn innerPointer(self: *Self) ?*anyopaque {
         const _send: *const fn (*Self, objc.SEL) callconv(.c) ?*anyopaque = @ptrCast(objc.msgSendFn(?*anyopaque));
@@ -389,5 +430,8 @@ const __externs = struct {
     pub extern const FXExtern: c_long;
     pub extern fn FXFunction(?[*:0]const u8, c_long, ...) callconv(.c) void;
     pub extern fn FXMakeSize(f64, f64) callconv(.c) FxSize;
+    pub extern fn FXFillPoints(?*FxPoint, c_ulong) callconv(.c) void;
+    pub extern fn FXHashBytes(?*const anyopaque, c_ulong, ?*[32]u8) callconv(.c) void;
+    pub extern fn FXSum(?*const FxSize, ?[*]const f64, c_ulong) callconv(.c) f64;
     pub extern fn FXGetCallback() callconv(.c) ?*const fn () callconv(.c) void;
 };

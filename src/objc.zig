@@ -784,3 +784,22 @@ fn encodeType(comptime T: type) [:0]const u8 {
         else => "?",
     };
 }
+
+/// The common length of slices passed for one C length parameter: `slices`
+/// is a tuple of slices and optional slices, and null ones don't count.
+/// Panics if two lengths differ.
+pub fn sliceLen(slices: anytype) usize {
+    var len: ?usize = null;
+    inline for (slices) |s| {
+        const n: ?usize = switch (@typeInfo(@TypeOf(s))) {
+            .optional => if (s) |x| x.len else null,
+            else => s.len,
+        };
+        if (n) |v| {
+            if (len) |l| {
+                if (l != v) @panic("slices passed for the same C length must have the same length");
+            } else len = v;
+        }
+    }
+    return len orelse 0;
+}
