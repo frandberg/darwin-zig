@@ -12,7 +12,7 @@ test "NSData from a byte slice, and back into a buffer" {
     const pool = objc.autoreleasePoolPush();
     defer objc.autoreleasePoolPop(pool);
     const bytes = "hello, slices";
-    const data = foundation.Data.dataWithBytesLength(bytes);
+    const data = foundation.Data.dataWithBytes(bytes);
     try std.testing.expectEqual(bytes.len, data.length());
     var buf: [bytes.len]u8 = undefined;
     data.getBytesLength(&buf);
@@ -23,8 +23,8 @@ test "NSMutableData appends a slice" {
     const pool = objc.autoreleasePoolPush();
     defer objc.autoreleasePoolPop(pool);
     const data = foundation.MutableData.dataWithLength(0) orelse return error.OutOfMemory;
-    data.appendBytesLength("abc");
-    data.appendBytesLength("de");
+    data.appendBytes("abc");
+    data.appendBytes("de");
     try std.testing.expectEqual(@as(usize, 5), data.length());
 }
 
@@ -69,14 +69,23 @@ test "NSString from UTF-16 characters" {
     const pool = objc.autoreleasePoolPush();
     defer objc.autoreleasePoolPop(pool);
     const chars = std.unicode.utf8ToUtf16LeStringLiteral("héllo");
-    const s = foundation.String.stringWithCharactersLength(chars);
+    const s = foundation.String.stringWithCharacters(chars);
     try std.testing.expectEqual(chars.len, s.length());
+}
+
+test "NSRange.fromSlice for a pointer + range method" {
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+    const s = objc.makeString(foundation.String, "range");
+    var buf: [3]u16 = undefined;
+    s.getCharactersRange(&buf[0], .fromSlice(1, &buf));
+    try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("ang"), &buf);
 }
 
 test "NSIndexPath from a slice of indexes" {
     const pool = objc.autoreleasePoolPush();
     defer objc.autoreleasePoolPop(pool);
-    const path = foundation.IndexPath.indexPathWithIndexesLength(&.{ 3, 1, 4 });
+    const path = foundation.IndexPath.indexPathWithIndexes(&.{ 3, 1, 4 });
     try std.testing.expectEqual(@as(usize, 3), path.length());
     try std.testing.expectEqual(@as(usize, 4), path.indexAtPosition(2));
 }
@@ -87,7 +96,7 @@ test "Metal buffer from a byte slice" {
     const device = metal.createSystemDefaultDevice() orelse return error.SkipZigTest;
     defer device.release();
     const values = [_]f32{ 1, 2, 3, 4 };
-    const buffer = device.newBufferWithBytesLengthOptions(std.mem.asBytes(&values), .storage_mode_shared) orelse return error.OutOfMemory;
+    const buffer = device.newBufferWithBytes(std.mem.asBytes(&values), .storage_mode_shared) orelse return error.OutOfMemory;
     defer buffer.release();
     try std.testing.expectEqual(@sizeOf(@TypeOf(values)), buffer.length());
     const contents: *const [4]f32 = @ptrCast(@alignCast(buffer.contents()));

@@ -330,7 +330,7 @@ pub const FxThing = opaque {
 
     /// `-[FXThing setXs:ys:count:]`
     /// `xs` and `ys` must have the same length (C `count`).
-    pub fn setXsYsCount(self: *Self, xs: []const f64, ys: ?[]const f64) void {
+    pub fn setXs(self: *Self, xs: []const f64, ys: ?[]const f64) void {
         const _len0: usize = objc.sliceLen(.{ xs, ys });
         const _send: *const fn (*Self, objc.SEL, [*]const f64, ?[*]const f64, c_ulong) callconv(.c) void = @ptrCast(objc.msgSendFn(void));
         _send(self, objc.sel("setXs:ys:count:"), @ptrCast(@constCast(xs.ptr)), if (ys) |_s| @ptrCast(@constCast(_s.ptr)) else null, @intCast(_len0));
@@ -338,7 +338,7 @@ pub const FxThing = opaque {
 
     /// `-[FXThing getName:maxLength:]`
     /// Writes up to `.len` elements into `buffer`.
-    pub fn getNameMaxLength(self: *Self, buffer: []u8) c_ulong {
+    pub fn getName(self: *Self, buffer: []u8) c_ulong {
         const _len0: usize = buffer.len;
         const _send: *const fn (*Self, objc.SEL, *u8, c_ulong) callconv(.c) c_ulong = @ptrCast(objc.msgSendFn(c_ulong));
         const _ret = _send(self, objc.sel("getName:maxLength:"), @ptrCast(@constCast(buffer.ptr)), @intCast(_len0));
@@ -346,7 +346,7 @@ pub const FxThing = opaque {
     }
 
     /// `-[FXThing moveTo:index:]`
-    pub fn moveToIndex(self: *Self, point: *FxPoint, size: c_ulong) void {
+    pub fn moveTo(self: *Self, point: *FxPoint, size: c_ulong) void {
         const _send: *const fn (*Self, objc.SEL, *FxPoint, c_ulong) callconv(.c) void = @ptrCast(objc.msgSendFn(void));
         _send(self, objc.sel("moveTo:index:"), point, size);
     }

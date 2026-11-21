@@ -48,9 +48,9 @@ pub fn main() !void {
         x.* = @floatFromInt(i);
         y.* = @floatFromInt(2 * i);
     }
-    const a_buf = device.newBufferWithBytesLengthOptions(std.mem.asBytes(&a), .storage_mode_shared) orelse return error.OutOfMemory;
+    const a_buf = device.newBufferWithBytes(std.mem.asBytes(&a), .storage_mode_shared) orelse return error.OutOfMemory;
     defer a_buf.release();
-    const b_buf = device.newBufferWithBytesLengthOptions(std.mem.asBytes(&b), .storage_mode_shared) orelse return error.OutOfMemory;
+    const b_buf = device.newBufferWithBytes(std.mem.asBytes(&b), .storage_mode_shared) orelse return error.OutOfMemory;
     defer b_buf.release();
     const out_buf = device.newBufferWithLengthOptions(@sizeOf(@TypeOf(a)), .storage_mode_shared) orelse return error.OutOfMemory;
     defer out_buf.release();
@@ -61,11 +61,12 @@ pub fn main() !void {
     const commands = queue.commandBuffer() orelse return error.NoCommandBuffer;
     const encoder = commands.computeCommandEncoder() orelse return error.NoEncoder;
     encoder.setComputePipelineState(pipeline);
-    encoder.setBufferOffsetAtIndex(a_buf, 0, 0);
-    encoder.setBufferOffsetAtIndex(b_buf, 0, 1);
-    encoder.setBufferOffsetAtIndex(out_buf, 0, 2);
+    // Buffers 0, 1 and 2 in one call: a pointer and an NSRange.
+    var buffers = [_]?*metal.Buffer{ a_buf, b_buf, out_buf };
+    var offsets = [_]c_ulong{ 0, 0, 0 };
+    encoder.setBuffersOffsetsWithRange(&buffers, &offsets, .fromSlice(0, &buffers));
     const group_width = @min(pipeline.maxTotalThreadsPerThreadgroup(), count);
-    encoder.dispatchThreadsThreadsPerThreadgroup(
+    encoder.dispatchThreads(
         .{ .width = count, .height = 1, .depth = 1 },
         .{ .width = group_width, .height = 1, .depth = 1 },
     );

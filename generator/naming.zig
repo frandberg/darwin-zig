@@ -177,6 +177,17 @@ pub fn methodName(gpa: Allocator, selector: []const u8, error_transform: bool) [
     return camelWords(gpa, words.items);
 }
 
+/// The method's name from the first part of its selector only, without the
+/// argument labels: `newBufferWithBytes:length:options:` -> `newBufferWithBytes`.
+/// With `error_transform`, a single `fooAndReturnError:` part becomes `foo`.
+/// Callers fall back to `methodName` when two methods would share a name.
+pub fn baseMethodName(gpa: Allocator, selector: []const u8, error_transform: bool) []const u8 {
+    const colon = std.mem.indexOfScalar(u8, selector, ':') orelse return methodName(gpa, selector, error_transform);
+    const first = selector[0..colon];
+    const only_one = colon == selector.len - 1;
+    return methodName(gpa, if (only_one) selector else first, error_transform and only_one);
+}
+
 /// Cocoa method families whose results the caller owns (+1).
 pub fn isOwnedFamily(selector: []const u8) bool {
     var s = selector;
@@ -276,4 +287,16 @@ test splitWords {
     try std.testing.expectEqualStrings("Texture2dArray", pascal(a, "Texture2DArray"));
     try std.testing.expectEqualStrings("Rect", pascal(a, stripPrefix("CGRect", &.{"CG"})));
     try std.testing.expectEqualStrings("allocator_default", snake(a, stripPrefix("kCFAllocatorDefault", &.{"CF"})));
+}
+
+test baseMethodName {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("newBufferWithBytes", baseMethodName(a, "newBufferWithBytes:length:options:", false));
+    try std.testing.expectEqualStrings("writeToUrl", baseMethodName(a, "writeToURL:options:error:", true));
+    try std.testing.expectEqualStrings("commitEditing", baseMethodName(a, "commitEditingAndReturnError:", true));
+    try std.testing.expectEqualStrings("setTitle", baseMethodName(a, "setTitle:", false));
+    try std.testing.expectEqualStrings("title", baseMethodName(a, "title", false));
 }

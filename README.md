@@ -89,6 +89,7 @@ In this repo:
 | `NSWindow` (AppKit) | `appkit.Window`, an `opaque` with methods, `Super`, `as()`, `retain/release` |
 | `-setTitle:` / `title` property | `window.setTitle("…")`, `window.title()` |
 | `-initWithContentRect:styleMask:…` | `Window.initWithContentRectStyleMask…(…)`, which does alloc + init and returns a +1 object |
+| selectors with several parts: `-newBufferWithBytes:length:options:` | named by the first part, `device.newBufferWithBytes(…)`, when that is unambiguous. Otherwise every part stays: `initWithContentRect:styleMask:backing:defer:` has a `…:screen:` sibling, so it's `initWithContentRectStyleMaskBackingDefer`. This is decided once per selector, where it is first declared, so subclasses and adopters use the same name. The doc comment always shows the full selector. |
 | inherited methods | repeated on every subclass (`button.setFrame(…)`, no `as()` needed); `instancetype` becomes the subclass, and the subclass's own redeclarations win |
 | `_Nullable` / `_Nonnull` | `?*T` / `*T` (unannotated is treated as nullable) |
 | object parameters | `anytype`: takes the class or any subclass (checked at compile time), `null` if nullable |
@@ -108,6 +109,7 @@ In this repo:
 | `id<Protocol>` | the protocol type, with its methods and those of the protocols it extends callable |
 | `@protocol` (implementing it) | `Proto.Methods.x` holds each method's selector and expected `fn` type; `Proto.implement(.x, f)` checks `f` against it |
 | pointer + length parameters (`slice` semantics): `-[NSData initWithBytes:length:]`, `CGContextFillRects(c, rects, count)` | one Zig slice per pointer: `Data.initWithBytesLength(bytes)`, `cgContextFillRects(c, rects)`; pointers that share a length must have the same `.len` (checked) |
+| `NSRange`, `CFRange` (any struct of `location` and `length`) | `.fromSlice(location, items)` for methods that take a pointer and a range: `encoder.setBuffersOffsetsWithRange(&buffers, &offsets, .fromSlice(0, &buffers))` |
 | `id`, generics (`ObjectType`) | `*objc.Object`; use `objc.cast(T, obj)` for a checked downcast |
 
 Method names are the selector pieces joined in camelCase, so you can find
@@ -173,7 +175,7 @@ doesn't know. It uses:
   {"kind":"slice","method":"-[MTLDevice newBufferWithBytes:length:options:]","pointers":["pointer"],"length":"length","unit":"bytes"}
   ```
   ```zig
-  const buffer = device.newBufferWithBytesLengthOptions(std.mem.asBytes(&values), .storage_mode_shared);
+  const buffer = device.newBufferWithBytes(std.mem.asBytes(&values), .storage_mode_shared);
   ```
   A `void *` takes `[]const u8` (`unit: bytes`); a typed pointer takes
   `[]const T`, or `[]T` when the callee writes to it. An entry for a method
@@ -198,14 +200,14 @@ ordinary flags whose extra constants are masks or combinations.
 ## Known gaps / next steps
 
 - **More semantics**: slices for the frameworks not yet reviewed
-  (`apple-api review slices --unreviewed AppKit`), the `NSRange` shape
-  (`setBuffers:offsets:withRange:`), method renames, wrong nullability.
+  (`apple-api review slices --unreviewed AppKit`), method renames, wrong
+  nullability.
 - **Generics**: `NSArray<NSString *>` is just `*foundation.Array` for now.
 - **Variadic methods** (`stringWithFormat:`) are skipped.
 - **C pointers** without a `slice` entry are `*T`, except `const` pointers to
   numbers (`[*]const T`) and C strings (`[*:0]const u8`).
-- **Method names** still spell out the length (`newBufferWithBytesLengthOptions`
-  takes no length); they follow the selector.
+- **Methods that take a pointer and an `NSRange`** (`setBuffers:offsets:withRange:`)
+  keep raw pointers; `Range.fromSlice` builds the range from a slice.
 - **Swift-only frameworks** (SwiftUI, … 72 in the macOS SDK) are out of scope,
   as are DriverKit (C++) and Tk (needs X11 headers).
 - iOS should mostly work with `-Dclang-target=arm64-apple-ios17.0`, but it's untested.

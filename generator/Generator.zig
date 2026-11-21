@@ -110,6 +110,12 @@ cur: *FileOut = undefined,
 /// The class, category or protocol each method is declared in.
 method_owner: std.AutoHashMapUnmanaged(*const Facts.Method, *const Facts.Decl) = .empty,
 ancestry: std.AutoHashMapUnmanaged(*const Facts.Decl, []const []const u8) = .empty,
+/// Classes and protocols by name (NSObject is both).
+containers: std.StringHashMapUnmanaged(std.ArrayList(*const Facts.Decl)) = .empty,
+/// The methods visible in a class or protocol, for naming decisions.
+visible: std.AutoHashMapUnmanaged(*const Facts.Decl, []Method) = .empty,
+/// "<container>:<+/-selector>" -> whether the method loses its argument labels.
+base_ok: std.StringHashMapUnmanaged(bool) = .empty,
 
 pub fn init(gpa: Allocator, facts: *const Facts, semantics: *const Semantics, requested: []const []const u8, platform: []const u8) Generator {
     return .{ .gpa = gpa, .facts = facts, .semantics = semantics, .requested = requested, .platform = platform };
@@ -889,17 +895,25 @@ const SlicePointer = struct {
 /// The slices of a method, looked up by the method's declaring container,
 /// then its superclasses and protocols.
 fn methodSlices(g: *Generator, m: Method) []const Semantics.Slice {
-    if (g.method_owner.count() == 0) {
-        for (g.facts.decls) |*d| for (d.methods) |*fm| g.method_owner.put(g.gpa, fm, d) catch oom();
-    }
-    const owner = g.method_owner.get(m.fact) orelse return &.{};
-    const gop = g.ancestry.getOrPut(g.gpa, owner) catch oom();
-    if (!gop.found_existing) gop.value_ptr.* = g.facts.ancestry(g.gpa, owner);
-    for (gop.value_ptr.*) |name| {
+    const owner = g.ownerOf(m) orelse return &.{};
+    for (g.ancestryOf(owner)) |name| {
         const found = g.semantics.slices(g.gpa, Semantics.methodKey(g.gpa, m.is_class, name, m.selector));
         if (found.len > 0) return found;
     }
     return &.{};
+}
+
+fn ownerOf(g: *Generator, m: Method) ?*const Facts.Decl {
+    if (g.method_owner.count() == 0) {
+        for (g.facts.decls) |*d| for (d.methods) |*fm| g.method_owner.put(g.gpa, fm, d) catch oom();
+    }
+    return g.method_owner.get(m.fact);
+}
+
+fn ancestryOf(g: *Generator, d: *const Facts.Decl) []const []const u8 {
+    const gop = g.ancestry.getOrPut(g.gpa, d) catch oom();
+    if (!gop.found_existing) gop.value_ptr.* = g.facts.ancestry(g.gpa, d);
+    return gop.value_ptr.*;
 }
 
 /// The pointee of a pointer (or array) parameter, keeping typedef names.
@@ -1027,15 +1041,16 @@ fn nameMethods(g: *Generator, methods: []Method, members: *std.StringHashMapUnma
     // Names the methods would get without any error-union renaming.
     var plain: std.StringHashMapUnmanaged(void) = .empty;
     for (methods) |m| plain.put(g.gpa, naming.methodName(g.gpa, m.selector, false), {}) catch oom();
+    const bases = g.baseNames(methods, true);
     // Instance methods and initializers first so they keep the plain name
     // when a class method has the same selector.
     for ([_]bool{ false, true }) |class_pass| {
-        for (methods) |*m| {
+        for (methods, bases) |*m, base| {
             if (m.is_class != class_pass) continue;
-            var name = naming.methodName(g.gpa, m.selector, m.error_transform);
+            var name = base orelse naming.methodName(g.gpa, m.selector, m.error_transform);
             // Like Swift, `fooAndReturnError:` only becomes `foo` if no other
             // method is called that (`commitEditing` vs `commitEditingAndReturnError:`).
-            if (m.error_transform and plain.contains(name) and std.mem.endsWith(u8, m.selector, "AndReturnError:"))
+            if (base == null and m.error_transform and plain.contains(name) and std.mem.endsWith(u8, m.selector, "AndReturnError:"))
                 name = naming.methodName(g.gpa, m.selector, false);
             if (members.contains(name) and m.is_class) {
                 var buf = g.concat(&.{ "class", name });
@@ -1049,6 +1064,91 @@ fn nameMethods(g: *Generator, methods: []Method, members: *std.StringHashMapUnma
             m.name = name;
         }
     }
+}
+
+/// Each method's name without argument labels (`newBufferWithBytes`), or
+/// null where it keeps its labels. With `error_transform`, the decision is
+/// made once per selector, where it is first declared (see `baseAllowed`),
+/// so a method has the same name in every class; otherwise (protocol
+/// `Methods` tables) only within `methods`.
+fn baseNames(g: *Generator, methods: []const Method, error_transform: bool) []const ?[]const u8 {
+    const bases = g.gpa.alloc(?[]const u8, methods.len) catch oom();
+    var counts: std.StringHashMapUnmanaged(usize) = .empty;
+    for (methods, bases) |m, *b| {
+        b.* = if (error_transform and !g.baseAllowed(m)) null else naming.baseMethodName(g.gpa, m.selector, error_transform and m.error_transform);
+        const gop = counts.getOrPut(g.gpa, b.* orelse continue) catch oom();
+        gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+    }
+    // Two allowed methods with one name here (from unrelated protocols): both
+    // keep their labels.
+    for (bases) |*b| {
+        if (b.*) |name| if (counts.get(name).? > 1) {
+            b.* = null;
+        };
+    }
+    return bases;
+}
+
+/// Whether `m` loses its argument labels: decided in the topmost class or
+/// protocol that declares its selector, among the methods visible there.
+/// Subclasses, redeclarations and adopters reuse the decision, and adding
+/// frameworks to the build can't change it.
+fn baseAllowed(g: *Generator, m: Method) bool {
+    if (std.mem.indexOfScalar(u8, m.selector, ':') == null) return true;
+    const top = g.topmostDeclaration(m) orelse return false;
+    const key = g.fmt("{x}:{s}{s}", .{ @intFromPtr(top), if (m.is_class) "+" else "-", m.selector });
+    if (g.base_ok.get(key)) |ok| return ok;
+    const want = naming.baseMethodName(g.gpa, m.selector, m.error_transform);
+    var n: usize = 0;
+    for (g.visibleMethods(top)) |v| {
+        if (std.mem.eql(u8, naming.baseMethodName(g.gpa, v.selector, v.error_transform), want)) n += 1;
+    }
+    const ok = n <= 1;
+    g.base_ok.put(g.gpa, key, ok) catch oom();
+    return ok;
+}
+
+/// The most general class or protocol in `m`'s ancestry that declares it.
+fn topmostDeclaration(g: *Generator, m: Method) ?*const Facts.Decl {
+    const owner = g.ownerOf(m) orelse return null;
+    if (g.containers.count() == 0) for (g.facts.decls) |*d| {
+        if (d.kind != .class and d.kind != .protocol) continue;
+        const gop = g.containers.getOrPut(g.gpa, d.name) catch oom();
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        gop.value_ptr.append(g.gpa, d) catch oom();
+    };
+    const names = g.ancestryOf(owner);
+    var i = names.len;
+    while (i > 0) {
+        i -= 1;
+        const list = g.containers.get(names[i]) orelse continue;
+        for (list.items) |d| if (g.declares(d, m.selector, m.is_class)) return d;
+    }
+    return if (owner.kind == .category) g.facts.decl(owner.super) else owner;
+}
+
+fn declares(g: *Generator, d: *const Facts.Decl, selector: []const u8, is_class: bool) bool {
+    for (d.methods) |fm| if (fm.class_method == is_class and std.mem.eql(u8, fm.selector, selector)) return true;
+    if (d.kind == .class) for (g.categoriesOf(d)) |cat| {
+        for (cat.methods) |fm| if (fm.class_method == is_class and std.mem.eql(u8, fm.selector, selector)) return true;
+    };
+    return false;
+}
+
+/// Every method a class (with its categories, superclasses and protocols) or
+/// a protocol (with the ones it extends) has, with `error_transform` set.
+fn visibleMethods(g: *Generator, d: *const Facts.Decl) []Method {
+    const gop = g.visible.getOrPut(g.gpa, d) catch oom();
+    if (gop.found_existing) return gop.value_ptr.*;
+    const methods = if (d.kind == .class) g.collectClassMethods(d) else blk: {
+        var set: MethodSet = .{};
+        g.addMethods(&set, d, .all, null);
+        g.addProtocolMethods(&set, d, .all, 0);
+        break :blk set.list.items;
+    };
+    for (methods) |*v| v.error_transform = g.isErrorTransform(v.*);
+    gop.value_ptr.* = methods;
+    return methods;
 }
 
 fn paramName(g: *Generator, raw: []const u8, index: usize, members: *const std.StringHashMapUnmanaged(void), used: *std.StringHashMapUnmanaged(void)) []const u8 {
@@ -1319,8 +1419,9 @@ fn renderImplSignatures(g: *Generator, out: *Buf, methods: []const Method) void 
         \\
     );
     var used: std.StringHashMapUnmanaged(void) = .empty;
-    for (methods) |m| {
-        var name = naming.methodName(g.gpa, m.selector, false);
+    const bases = g.baseNames(methods, false);
+    for (methods, bases) |m, base| {
+        var name = base orelse naming.methodName(g.gpa, m.selector, false);
         while (used.contains(name)) name = g.concat(&.{ name, "_" });
         used.put(g.gpa, name, {}) catch oom();
         const f = g.implFnType(m) orelse continue;
@@ -1435,7 +1536,43 @@ fn renderRecord(g: *Generator, idx: u32) void {
         out.print("pub const {s} = opaque {{}};\n\n", .{name});
         return;
     }
-    out.print("pub const {s} = {s};\n\n", .{ name, g.recordBody(d.fact, 0) });
+    var body = g.recordBody(d.fact, 0);
+    if (g.rangeIndexType(d.fact)) |index_ty| {
+        // A `{location, length}` range (NSRange, CFRange): add `fromSlice`
+        // for methods that take a pointer and a range,
+        // `encoder.setBuffers(&buffers, &offsets, .fromSlice(0, &buffers))`.
+        const close = std.mem.lastIndexOfScalar(u8, body, '}').?;
+        body = g.fmt(
+            \\{s}
+            \\    /// The range `items` covers when it starts at `location`.
+            \\    pub fn fromSlice(location: {s}, items: anytype) @This() {{
+            \\        return .{{ .location = location, .length = @intCast(items.len) }};
+            \\    }}
+            \\}}
+        , .{ body[0..close], index_ty });
+    }
+    out.print("pub const {s} = {s};\n\n", .{ name, body });
+}
+
+/// The Zig type of `location` if `def` is a struct of just an integer
+/// `location` and `length`.
+fn rangeIndexType(g: *Generator, def: *const Facts.Decl) ?[]const u8 {
+    if (def.is_union or def.fields.len != 2) return null;
+    if (!std.mem.eql(u8, def.fields[0].name, "location") or !std.mem.eql(u8, def.fields[1].name, "length")) return null;
+    for (def.fields) |f| {
+        if (f.bitfield or builtinName(g.canonicalKind(f.type)) == null or !isIntegerKind(g.canonicalKind(f.type))) return null;
+    }
+    return switch (g.classify(def.fields[0].type, "Self")) {
+        .plain => |p| p,
+        else => null,
+    };
+}
+
+fn isIntegerKind(kind: c_int) bool {
+    return switch (kind) {
+        TK.char_u, TK.uchar, TK.ushort, TK.uint, TK.ulong, TK.ulonglong, TK.char_s, TK.schar, TK.short, TK.int, TK.long, TK.longlong => true,
+        else => false,
+    };
 }
 
 const EnumConst = struct { c_name: []const u8, value: u64, svalue: i64, fact: *const Facts.EnumConstant };
