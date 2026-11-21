@@ -54,9 +54,10 @@ pub fn main(init: std.process.Init) !void {
     const out_dir = output orelse usage();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, facts_path orelse usage(), gpa, .unlimited);
     var facts: Facts = try facts_json.read(gpa, bytes);
-    // `umbrella` entries are the extractor's and `not_slice` changes nothing;
+    // `umbrella` entries are the extractor's; `flags` and `not_slice` record
+    // a review and change nothing;
     // the rest change the bindings.
-    const semantics = try Semantics.loadStrict(gpa, io, semantics_dirs.items, &.{ .umbrella, .header_owner, .option_field, .plain_enum, .slice, .not_slice });
+    const semantics = try Semantics.loadStrict(gpa, io, semantics_dirs.items, &.{ .umbrella, .header_owner, .option_field, .plain_enum, .flags, .slice, .not_slice });
 
     var gen = Generator.init(gpa, &facts, &semantics, facts.header.requested, platform);
     gen.collect();

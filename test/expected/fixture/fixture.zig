@@ -43,6 +43,84 @@ pub const FxOptions = packed struct(u64) {
     }
 };
 
+/// `FXEdges`
+pub const FxEdges = packed struct(u64) {
+    top: bool = false,
+    bottom: bool = false,
+    _2: u62 = 0,
+
+    pub const all: FxEdges = @bitCast(@as(u64, 3));
+
+    pub const IntType = u64;
+
+    pub inline fn toInt(self: FxEdges) u64 {
+        return @bitCast(self);
+    }
+    pub inline fn fromInt(value: u64) FxEdges {
+        return @bitCast(value);
+    }
+    /// Every bit the SDK defines for this type.
+    pub const all_known: FxEdges = @bitCast(@as(u64, 0x3));
+    /// `a | b`
+    pub inline fn merge(a: FxEdges, b: FxEdges) FxEdges {
+        return @bitCast(a.toInt() | b.toInt());
+    }
+    /// `a & b`
+    pub inline fn intersect(a: FxEdges, b: FxEdges) FxEdges {
+        return @bitCast(a.toInt() & b.toInt());
+    }
+    /// `a & ~b`
+    pub inline fn subtract(a: FxEdges, b: FxEdges) FxEdges {
+        return @bitCast(a.toInt() & ~b.toInt());
+    }
+    /// The known flags not set in `a`.
+    pub inline fn complement(a: FxEdges) FxEdges {
+        return @bitCast(~a.toInt() & all_known.toInt());
+    }
+    /// Are all flags of `b` set in `a`?
+    pub inline fn contains(a: FxEdges, b: FxEdges) bool {
+        return (a.toInt() & b.toInt()) == b.toInt();
+    }
+};
+
+/// `FXSingleBits`
+pub const FxSingleBits = packed struct(u64) {
+    one: bool = false,
+    two: bool = false,
+    _2: u62 = 0,
+
+    pub const IntType = u64;
+
+    pub inline fn toInt(self: FxSingleBits) u64 {
+        return @bitCast(self);
+    }
+    pub inline fn fromInt(value: u64) FxSingleBits {
+        return @bitCast(value);
+    }
+    /// Every bit the SDK defines for this type.
+    pub const all_known: FxSingleBits = @bitCast(@as(u64, 0x3));
+    /// `a | b`
+    pub inline fn merge(a: FxSingleBits, b: FxSingleBits) FxSingleBits {
+        return @bitCast(a.toInt() | b.toInt());
+    }
+    /// `a & b`
+    pub inline fn intersect(a: FxSingleBits, b: FxSingleBits) FxSingleBits {
+        return @bitCast(a.toInt() & b.toInt());
+    }
+    /// `a & ~b`
+    pub inline fn subtract(a: FxSingleBits, b: FxSingleBits) FxSingleBits {
+        return @bitCast(a.toInt() & ~b.toInt());
+    }
+    /// The known flags not set in `a`.
+    pub inline fn complement(a: FxSingleBits) FxSingleBits {
+        return @bitCast(~a.toInt() & all_known.toInt());
+    }
+    /// Are all flags of `b` set in `a`?
+    pub inline fn contains(a: FxSingleBits, b: FxSingleBits) bool {
+        return (a.toInt() & b.toInt()) == b.toInt();
+    }
+};
+
 /// `FXKind`
 pub const FxKind = enum(c_uint) {
     one = 1,

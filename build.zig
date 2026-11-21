@@ -54,6 +54,7 @@ pub fn build(b: *std.Build) void {
         .extractor = extractor,
         .generator = generator,
         .semantics = registry.path("semantics"),
+        .registry = registry.builder,
         .sdk = sdk,
         .libclang = libclang,
         .clang_target = clang_target,
@@ -138,6 +139,7 @@ pub fn build(b: *std.Build) void {
     fixture_gen.addFileArg(registry.path("test/expected/Fixture.facts.json"));
     fixture_gen.addArg("--semantics");
     fixture_gen.addDirectoryArg(registry.path("test/semantics/good"));
+    addJsonInputs(registry.builder, fixture_gen, "test/semantics/good");
     fixture_gen.addArg("--output");
     const fixture_out = fixture_gen.addOutputDirectoryArg("darwin");
     const update = b.addUpdateSourceFiles();
@@ -164,6 +166,7 @@ const GenOptions = struct {
     generator: *std.Build.Step.Compile,
     /// apple-api-registry's semantics.
     semantics: std.Build.LazyPath,
+    registry: *std.Build,
     sdk: ?[]const u8,
     libclang: ?[]const u8,
     clang_target: ?[]const u8,
@@ -179,6 +182,7 @@ fn addBindings(b: *std.Build, opts: GenOptions, frameworks: []const []const u8) 
     if (opts.clang_target) |t| extract.addArgs(&.{ "--target", t });
     extract.addArg("--semantics");
     extract.addDirectoryArg(opts.semantics);
+    addJsonInputs(opts.registry, extract, "semantics");
     extract.addArg("--output");
     const facts = extract.addOutputFileArg("facts.json");
     extract.addArgs(frameworks);
@@ -188,6 +192,22 @@ fn addBindings(b: *std.Build, opts: GenOptions, frameworks: []const []const u8) 
     gen.addFileArg(facts);
     gen.addArg("--semantics");
     gen.addDirectoryArg(opts.semantics);
+    addJsonInputs(opts.registry, gen, "semantics");
     gen.addArg("--output");
     return gen.addOutputDirectoryArg("darwin");
+}
+
+/// A directory argument doesn't make a step depend on the files in it, so
+/// a changed semantics file wouldn't regenerate the bindings: add every
+/// `*.json` in `dir` (of package `pkg`) as an input.
+fn addJsonInputs(pkg: *std.Build, run: *std.Build.Step.Run, dir: []const u8) void {
+    const io = pkg.graph.io;
+    var d = pkg.root.openDir(io, dir, .{ .iterate = true }) catch |err|
+        std.debug.panic("unable to open {s}: {t}", .{ dir, err });
+    defer d.close(io);
+    var it = d.iterate();
+    while (it.next(io) catch |err| std.debug.panic("unable to read {s}: {t}", .{ dir, err })) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+        run.addFileInput(pkg.path(pkg.fmt("{s}/{s}", .{ dir, entry.name })));
+    }
 }
