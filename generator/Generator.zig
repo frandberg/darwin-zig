@@ -882,6 +882,9 @@ const SliceRole = union(enum) {
     pointer: SlicePointer,
     /// The length, computed from the slices of `group`.
     length: usize,
+    /// A range (`NSRange`) whose length is computed from the slices of
+    /// `group`; the caller passes only its location.
+    range: struct { group: usize, location_type: []const u8 },
 };
 
 const SlicePointer = struct {
@@ -935,9 +938,16 @@ fn planSlices(g: *Generator, params: []const Facts.Param, slices: []const Semant
     const roles = g.gpa.alloc(SliceRole, params.len) catch oom();
     @memset(roles, .none);
     for (slices, 0..) |sl, group| {
-        const li = paramIndex(params, sl.length) orelse
+        const dot = std.mem.indexOfScalar(u8, sl.length, '.');
+        const li = paramIndex(params, sl.length[0 .. dot orelse sl.length.len]) orelse
             semanticsError("slice {s}: no parameter {s}", .{ what, sl.length });
-        roles[li] = .{ .length = group };
+        if (dot) |d| {
+            const rec = g.facts.decl(g.typeOf(g.typeOf(params[li].type).canonical).decl);
+            const location_type = (if (rec) |r| g.rangeIndexType(r) else null) orelse
+                semanticsError("slice {s}: {s} isn't the length of a range", .{ what, sl.length });
+            if (!std.mem.eql(u8, sl.length[d + 1 ..], "length")) semanticsError("slice {s}: {s} isn't the length of a range", .{ what, sl.length });
+            roles[li] = .{ .range = .{ .group = group, .location_type = location_type } };
+        } else roles[li] = .{ .length = group };
         for (sl.pointers) |pname| {
             const pi = paramIndex(params, pname) orelse
                 semanticsError("slice {s}: no parameter {s}", .{ what, pname });
@@ -1000,17 +1010,31 @@ fn sliceArg(g: *Generator, role: SliceRole, name: []const u8, slices: []const Se
             g.fmt("if ({s}) |_s| @ptrCast(@constCast(_s.ptr)) else null", .{name})
         else
             g.fmt("@ptrCast(@constCast({s}.ptr))", .{name}),
-        .length => |group| {
-            // Bytes of a typed pointer: scale by the element size.
-            if (slices[group].unit == .bytes) for (roles) |r| switch (r) {
-                .pointer => |p| if (p.group == group and !std.mem.eql(u8, p.elem, "u8"))
-                    return g.fmt("@intCast(_len{d} * @sizeOf({s}))", .{ group, p.elem }),
-                else => {},
-            };
-            return g.fmt("@intCast(_len{d})", .{group});
-        },
+        .length => |group| return g.sliceLength(group, slices, roles),
+        .range => |r| return g.fmt(".{{ .location = {s}_location, .length = {s} }}", .{ name, g.sliceLength(r.group, slices, roles) }),
         .none => unreachable,
     }
+}
+
+/// `@intCast(_len0)`, scaled to bytes for a typed pointer with `unit: bytes`.
+fn sliceLength(g: *Generator, group: usize, slices: []const Semantics.Slice, roles: []const SliceRole) []const u8 {
+    if (slices[group].unit == .bytes) for (roles) |r| switch (r) {
+        .pointer => |p| if (p.group == group and !std.mem.eql(u8, p.elem, "u8"))
+            return g.fmt("@intCast(_len{d} * @sizeOf({s}))", .{ group, p.elem }),
+        else => {},
+    };
+    return g.fmt("@intCast(_len{d})", .{group});
+}
+
+/// A parameter's declaration in a signature with slices: `values: []f64`,
+/// `range_location: usize`, or null for a length the slices supply.
+fn sliceParamDecl(g: *Generator, role: SliceRole, name: []const u8) ?[]const u8 {
+    return switch (role) {
+        .length => null,
+        .pointer => |p| g.fmt("{s}: {s}", .{ name, g.sliceType(p) }),
+        .range => |r| g.fmt("{s}_location: {s}", .{ name, r.location_type }),
+        .none => unreachable,
+    };
 }
 
 /// Doc lines for a method or function with slices.
@@ -1025,6 +1049,10 @@ fn writeSliceDocs(g: *Generator, out: *Buf, indent: []const u8, slices: []const 
         const items = members.items;
         const list = if (items.len < 2) items[0] else g.concat(&.{ std.mem.join(g.gpa, ", ", items[0 .. items.len - 1]) catch oom(), " and ", items[items.len - 1] });
         if (members.items.len > 1) out.print("{s}/// {s} must have the same length (C `{s}`).\n", .{ indent, list, sl.length });
+        if (std.mem.indexOfScalar(u8, sl.length, '.')) |dot| {
+            for (roles, names) |r, n| if (r == .range and r.range.group == group)
+                out.print("{s}/// The C `{s}` is `{s}_location` and the length of {s}.\n", .{ indent, sl.length[0..dot], n, list });
+        }
         if (sl.role == .capacity) out.print("{s}/// Writes up to `.len` elements into {s}.\n", .{ indent, list });
     }
 }
@@ -1239,8 +1267,8 @@ fn renderMethod(g: *Generator, out: *Buf, m: Method, members: *const std.StringH
         if (p.role == .length) continue;
         if (!first) out.write(", ");
         first = false;
-        if (p.role == .pointer) {
-            out.print("{s}: {s}", .{ p.name, g.sliceType(p.role.pointer) });
+        if (p.role != .none) {
+            out.write(g.sliceParamDecl(p.role, p.name).?);
             continue;
         }
         const ty: []const u8 = switch (p.ty) {
@@ -2008,8 +2036,11 @@ fn renderSliceWrapper(g: *Generator, out: *Buf, d: Decl, slices: []const Semanti
         if (r == .length) continue;
         if (!first) out.write(", ");
         first = false;
-        const ty = if (r == .pointer) g.sliceType(r.pointer) else g.abi(g.classifyParam(p.type));
-        out.print("{s}: {s}", .{ n, ty });
+        if (r != .none) {
+            out.write(g.sliceParamDecl(r, n).?);
+            continue;
+        }
+        out.print("{s}: {s}", .{ n, g.abi(g.classifyParam(p.type)) });
     }
     out.print(") {s} {{\n", .{g.abi(ret)});
     g.writeSliceLengths(out, "    ", roles, names.items, slices.len);

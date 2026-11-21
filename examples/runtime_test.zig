@@ -73,13 +73,30 @@ test "NSString from UTF-16 characters" {
     try std.testing.expectEqual(chars.len, s.length());
 }
 
-test "NSRange.fromSlice for a pointer + range method" {
+test "a slice for a pointer + NSRange method" {
     const pool = objc.autoreleasePoolPush();
     defer objc.autoreleasePoolPop(pool);
     const s = objc.makeString(foundation.String, "range");
     var buf: [3]u16 = undefined;
-    s.getCharactersRange(&buf[0], .fromSlice(1, &buf));
+    // -getCharacters:range: with the range {1, buf.len}.
+    s.getCharactersRange(&buf, 1);
     try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("ang"), &buf);
+}
+
+test "NSRange.fromSlice" {
+    const items = [_]u8{ 1, 2, 3 };
+    const r: foundation.Range = .fromSlice(4, &items);
+    try std.testing.expectEqual(@as(usize, 4), r.location);
+    try std.testing.expectEqual(@as(usize, 3), r.length);
+}
+
+test "NSData.getBytes into a slice for a range" {
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+    const data = foundation.Data.dataWithBytes("0123456789");
+    var buf: [4]u8 = undefined;
+    data.getBytesRange(&buf, 3);
+    try std.testing.expectEqualStrings("3456", &buf);
 }
 
 test "NSIndexPath from a slice of indexes" {

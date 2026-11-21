@@ -61,10 +61,9 @@ pub fn main() !void {
     const commands = queue.commandBuffer() orelse return error.NoCommandBuffer;
     const encoder = commands.computeCommandEncoder() orelse return error.NoEncoder;
     encoder.setComputePipelineState(pipeline);
-    // Buffers 0, 1 and 2 in one call: a pointer and an NSRange.
-    var buffers = [_]?*metal.Buffer{ a_buf, b_buf, out_buf };
-    var offsets = [_]c_ulong{ 0, 0, 0 };
-    encoder.setBuffersOffsetsWithRange(&buffers, &offsets, .fromSlice(0, &buffers));
+    // Buffers 0, 1 and 2 in one call: the C NSRange is the start index and
+    // the slices' length.
+    encoder.setBuffersOffsetsWithRange(&.{ a_buf, b_buf, out_buf }, &.{ 0, 0, 0 }, 0);
     const group_width = @min(pipeline.maxTotalThreadsPerThreadgroup(), count);
     encoder.dispatchThreads(
         .{ .width = count, .height = 1, .depth = 1 },

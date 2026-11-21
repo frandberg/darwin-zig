@@ -64,6 +64,17 @@ pub const FxPoint = extern struct {
     y: f64,
 };
 
+/// `FXRange`
+pub const FxRange = extern struct {
+    location: c_ulong,
+    length: c_ulong,
+
+    /// The range `items` covers when it starts at `location`.
+    pub fn fromSlice(location: c_ulong, items: anytype) @This() {
+        return .{ .location = location, .length = @intCast(items.len) };
+    }
+};
+
 /// `fx_float4`
 pub const FxFloat4 = @Vector(4, f32);
 
@@ -349,6 +360,14 @@ pub const FxThing = opaque {
     pub fn moveTo(self: *Self, point: *FxPoint, size: c_ulong) void {
         const _send: *const fn (*Self, objc.SEL, *FxPoint, c_ulong) callconv(.c) void = @ptrCast(objc.msgSendFn(void));
         _send(self, objc.sel("moveTo:index:"), point, size);
+    }
+
+    /// `-[FXThing getValues:range:]`
+    /// The C `range` is `range_location` and the length of `values`.
+    pub fn getValues(self: *Self, values: []f64, range_location: c_ulong) void {
+        const _len0: usize = values.len;
+        const _send: *const fn (*Self, objc.SEL, *f64, FxRange) callconv(.c) void = @ptrCast(objc.msgSendFn(void));
+        _send(self, objc.sel("getValues:range:"), @ptrCast(@constCast(values.ptr)), .{ .location = range_location, .length = @intCast(_len0) });
     }
 
     /// `-[FXThing innerPointer]`
