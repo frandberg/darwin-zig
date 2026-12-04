@@ -4,7 +4,10 @@
     .fingerprint = 0x133c600a44ff30c1,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .apple_api_registry = .{ .path = "../apple-api-registry" },
+        .apple_api_registry = .{
+            .url = "git+https://github.com/frandberg/apple-api-registry.git#d70d3daac27ea81385d531e0d32d1e00eed54dca",
+            .hash = "apple_api_registry-0.1.0-krmQw5eSBACdf4TNZyeXvdFbIcU_V-MU2Cv5OoLKMhbl",
+        },
     },
     .paths = .{
         "build.zig",
