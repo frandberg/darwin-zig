@@ -69,7 +69,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "objc", .module = objc }},
     });
-    for (frameworks) |f| darwin.linkFramework(f, .{});
+    linkFrameworks(b, darwin, frameworks, sdk);
 
     // `zig build gen` just writes the bindings into zig-out/darwin for reading.
     const install_gen = b.addInstallDirectory(.{
@@ -81,7 +81,8 @@ pub fn build(b: *std.Build) void {
 
     // The examples use their own bindings so they don't depend on `-Dframeworks`.
     // They are only generated when an example step runs.
-    const example_frameworks: []const []const u8 = &.{ "Foundation", "AppKit", "Metal" };
+    // CoreAudioTypes is headers alone: the runtime test links the others beside it.
+    const example_frameworks: []const []const u8 = &.{ "Foundation", "AppKit", "Metal", "CoreAudioTypes" };
     const example_darwin = b.createModule(.{
         .root_source_file = addBindings(b, opts, example_frameworks).path(b, "darwin.zig"),
         .target = target,
@@ -89,7 +90,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "objc", .module = objc }},
     });
-    for (example_frameworks) |f| example_darwin.linkFramework(f, .{});
+    linkFrameworks(b, example_darwin, example_frameworks, sdk);
 
     const examples = [_]struct { name: []const u8, step: []const u8, desc: []const u8 }{
         .{ .name = "window", .step = "run-window", .desc = "Run the AppKit window example" },
@@ -171,6 +172,29 @@ const GenOptions = struct {
     libclang: ?[]const u8,
     clang_target: ?[]const u8,
 };
+
+/// Links `module` with each of `frameworks` but those of headers alone, found in the SDK at `sdk`
+/// (or `xcrun --show-sdk-path`'s): a framework whose directory holds no binary — CoreAudioTypes,
+/// whose types and constants other frameworks' APIs are written in — has bindings and nothing to
+/// link, and the linker refuses a framework it cannot find. A framework the SDK does not hold at
+/// all is linked, so the linker names it; without an SDK to look in, every framework is.
+fn linkFrameworks(b: *std.Build, module: *std.Build.Module, frameworks: []const []const u8, sdk: ?[]const u8) void {
+    const root = sdk orelse switch (b.runFallible(&.{ "xcrun", "--show-sdk-path" }, .{ .stderr_behavior = .ignore })) {
+        .success => |stdout| std.mem.trim(u8, stdout, " \t\r\n"),
+        else => null,
+    };
+    const io = b.graph.io;
+    for (frameworks) |f| {
+        if (root) |path| {
+            const directory = b.fmt("{s}/System/Library/Frameworks/{s}.framework", .{ path, f });
+            const binary = b.fmt("{s}/{s}.tbd", .{ directory, f });
+            const held = if (std.Io.Dir.accessAbsolute(io, directory, .{})) |_| true else |_| false;
+            const has_binary = if (std.Io.Dir.accessAbsolute(io, binary, .{})) |_| true else |_| false;
+            if (held and !has_binary) continue;
+        }
+        module.linkFramework(f, .{});
+    }
+}
 
 /// Extracts the facts for `frameworks`, generates their bindings and returns
 /// the output directory.

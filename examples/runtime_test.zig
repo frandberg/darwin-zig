@@ -1,12 +1,19 @@
 //! Calls real Foundation and Metal APIs through the slice parameters that
-//! apple-api-registry's `slice` semantics give them, and checks the results.
-//! Run with `zig build test-runtime`.
+//! apple-api-registry's `slice` semantics give them, and checks the results;
+//! and links a framework of headers alone beside them. Run with
+//! `zig build test-runtime`.
 
 const std = @import("std");
 const darwin = @import("darwin");
 const objc = darwin.objc;
 const foundation = darwin.foundation;
 const metal = darwin.metal;
+
+test "a framework of headers alone gives its constants, and links beside the rest" {
+    // CoreAudioTypes has no binary in the SDK: linking it would fail the whole test binary.
+    try std.testing.expectEqual(@as(u32, std.mem.readInt(u32, "lpcm", .big)), darwin.coreaudiotypes.format_linear_pcm);
+    try std.testing.expectEqual(darwin.coreaudiotypes.format_flag_is_float | darwin.coreaudiotypes.format_flag_is_packed, darwin.coreaudiotypes.format_flags_native_float_packed);
+}
 
 test "NSData from a byte slice, and back into a buffer" {
     const pool = objc.autoreleasePoolPush();
