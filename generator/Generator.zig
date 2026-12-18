@@ -176,6 +176,7 @@ const prefix_table = [_]PrefixEntry{
     .{ .framework = "UserNotifications", .prefixes = &.{"UN"} },
     .{ .framework = "StoreKit", .prefixes = &.{"SK"} },
     .{ .framework = "CoreAudio", .prefixes = &.{"Audio"} },
+    .{ .framework = "CoreAudioTypes", .prefixes = &.{"Audio"} },
     .{ .framework = "AudioToolbox", .prefixes = &.{"Audio"} },
 };
 
