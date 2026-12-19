@@ -164,6 +164,7 @@ const prefix_table = [_]PrefixEntry{
     .{ .framework = "AVFoundation", .prefixes = &.{"AV"} },
     .{ .framework = "WebKit", .prefixes = &.{"WK"} },
     .{ .framework = "GameController", .prefixes = &.{"GC"} },
+    .{ .framework = "CoreHaptics", .prefixes = &.{"CH"} },
     .{ .framework = "SpriteKit", .prefixes = &.{"SK"} },
     .{ .framework = "SceneKit", .prefixes = &.{"SCN"} },
     .{ .framework = "MapKit", .prefixes = &.{"MK"} },
