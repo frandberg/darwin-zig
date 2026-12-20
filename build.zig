@@ -13,6 +13,11 @@ const std = @import("std");
 /// machine (found with `xcrun`), so nothing from the SDK is redistributed:
 /// apple-api-registry's extractor writes the facts about the frameworks'
 /// API, and the generator turns them into Zig.
+///
+/// A consumer that carries the two tools prebuilt — built with `-Dtool-target` for
+/// where they will run — passes them as `.extractor` and `.generator`, and nothing
+/// is compiled for the bindings. The SDK's settings are inputs of both configuring
+/// and extracting, so an SDK updated in place generates again.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -22,9 +27,14 @@ pub fn build(b: *std.Build) void {
     const sdk = b.option([]const u8, "sdk", "Path to the Apple SDK (default: xcrun --show-sdk-path)");
     const libclang = b.option([]const u8, "libclang", "Path to libclang.dylib (default: from the Xcode toolchain)");
     const clang_target = b.option([]const u8, "clang-target", "Target triple used to parse the headers (default: arm64-apple-macos14.0)");
+    const given_extractor = b.option(std.Build.LazyPath, "extractor", "A prebuilt apple-api to run, rather than building one");
+    const given_generator = b.option(std.Build.LazyPath, "generator", "A prebuilt darwin-zig-generator to run, rather than building one");
+    const tool_target_query = b.option([]const u8, "tool-target", "Target the two tools are built for (default: the build machine)");
 
-    // Both tools run on the build machine.
-    const registry = b.dependency("apple_api_registry", .{ .target = b.graph.host, .optimize = .ReleaseSafe });
+    // Both tools run on the build machine, unless they are built to be carried elsewhere.
+    const tool_target = if (tool_target_query) |query| b.resolveTargetQuery(std.Target.Query.parse(.{ .arch_os_abi = query }) catch |err|
+        std.debug.panic("tool-target '{s}' is no target: {t}", .{ query, err })) else b.graph.host;
+    const registry = b.dependency("apple_api_registry", .{ .target = tool_target, .optimize = .ReleaseSafe });
     const extractor = registry.artifact("apple-api");
     b.installArtifact(extractor);
     b.installDirectory(.{ .source_dir = registry.path("semantics"), .install_dir = .prefix, .install_subdir = "share/apple-api/semantics" });
@@ -32,7 +42,7 @@ pub fn build(b: *std.Build) void {
         .name = "darwin-zig-generator",
         .root_module = b.createModule(.{
             .root_source_file = b.path("generator/main.zig"),
-            .target = b.graph.host,
+            .target = tool_target,
             .optimize = .ReleaseSafe,
             .imports = &.{
                 .{ .name = "facts", .module = registry.module("facts") },
@@ -50,12 +60,14 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    const sdk_root = findSdk(b, sdk);
     const opts: GenOptions = .{
-        .extractor = extractor,
-        .generator = generator,
+        .extractor = given_extractor orelse extractor.getEmittedBin(),
+        .generator = given_generator orelse generator.getEmittedBin(),
         .semantics = registry.path("semantics"),
         .registry = registry.builder,
         .sdk = sdk,
+        .sdk_root = sdk_root,
         .libclang = libclang,
         .clang_target = clang_target,
     };
@@ -69,7 +81,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "objc", .module = objc }},
     });
-    linkFrameworks(b, darwin, frameworks, sdk);
+    linkFrameworks(b, darwin, frameworks, sdk_root);
 
     // `zig build gen` just writes the bindings into zig-out/darwin for reading.
     const install_gen = b.addInstallDirectory(.{
@@ -90,7 +102,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "objc", .module = objc }},
     });
-    linkFrameworks(b, example_darwin, example_frameworks, sdk);
+    linkFrameworks(b, example_darwin, example_frameworks, sdk_root);
 
     const examples = [_]struct { name: []const u8, step: []const u8, desc: []const u8 }{
         .{ .name = "window", .step = "run-window", .desc = "Run the AppKit window example" },
@@ -163,26 +175,35 @@ pub fn build(b: *std.Build) void {
 }
 
 const GenOptions = struct {
-    extractor: *std.Build.Step.Compile,
-    generator: *std.Build.Step.Compile,
+    extractor: std.Build.LazyPath,
+    generator: std.Build.LazyPath,
     /// apple-api-registry's semantics.
     semantics: std.Build.LazyPath,
     registry: *std.Build,
     sdk: ?[]const u8,
+    /// The SDK the extractor reads, as `findSdk` found it.
+    sdk_root: ?[]const u8,
     libclang: ?[]const u8,
     clang_target: ?[]const u8,
 };
+
+/// The SDK at `sdk`, or `xcrun --show-sdk-path`'s, `null` without one. Its `SDKSettings.json` — which
+/// names its version — is an input of configuring, so an SDK updated in place configures again.
+fn findSdk(b: *std.Build, sdk: ?[]const u8) ?[]const u8 {
+    const root = sdk orelse switch (b.runFallible(&.{ "xcrun", "--show-sdk-path" }, .{ .stderr_behavior = .ignore })) {
+        .success => |stdout| std.mem.trim(u8, stdout, " \t\r\n"),
+        else => return null,
+    };
+    b.dependOnFileContents(.{ .cwd_relative = b.pathJoin(&.{ root, "SDKSettings.json" }) });
+    return root;
+}
 
 /// Links `module` with each of `frameworks` but those of headers alone, found in the SDK at `sdk`
 /// (or `xcrun --show-sdk-path`'s): a framework whose directory holds no binary — CoreAudioTypes,
 /// whose types and constants other frameworks' APIs are written in — has bindings and nothing to
 /// link, and the linker refuses a framework it cannot find. A framework the SDK does not hold at
 /// all is linked, so the linker names it; without an SDK to look in, every framework is.
-fn linkFrameworks(b: *std.Build, module: *std.Build.Module, frameworks: []const []const u8, sdk: ?[]const u8) void {
-    const root = sdk orelse switch (b.runFallible(&.{ "xcrun", "--show-sdk-path" }, .{ .stderr_behavior = .ignore })) {
-        .success => |stdout| std.mem.trim(u8, stdout, " \t\r\n"),
-        else => null,
-    };
+fn linkFrameworks(b: *std.Build, module: *std.Build.Module, frameworks: []const []const u8, root: ?[]const u8) void {
     const io = b.graph.io;
     for (frameworks) |f| {
         if (root) |path| {
@@ -199,8 +220,12 @@ fn linkFrameworks(b: *std.Build, module: *std.Build.Module, frameworks: []const 
 /// Extracts the facts for `frameworks`, generates their bindings and returns
 /// the output directory.
 fn addBindings(b: *std.Build, opts: GenOptions, frameworks: []const []const u8) std.Build.LazyPath {
-    const extract = b.addRunArtifact(opts.extractor);
+    const extract = std.Build.Step.Run.create(b, "run apple-api (facts.json)");
+    extract.addFileArg(opts.extractor);
     extract.addArg("extract");
+    // The SDK the headers come from, by its settings, which name its version: an updated SDK
+    // extracts again.
+    if (opts.sdk_root) |root| extract.addFileInput(.{ .cwd_relative = b.pathJoin(&.{ root, "SDKSettings.json" }) });
     if (opts.sdk) |s| extract.addArgs(&.{ "--sdk", s });
     if (opts.libclang) |l| extract.addArgs(&.{ "--libclang", l });
     if (opts.clang_target) |t| extract.addArgs(&.{ "--target", t });
@@ -211,7 +236,8 @@ fn addBindings(b: *std.Build, opts: GenOptions, frameworks: []const []const u8) 
     const facts = extract.addOutputFileArg("facts.json");
     extract.addArgs(frameworks);
 
-    const gen = b.addRunArtifact(opts.generator);
+    const gen = std.Build.Step.Run.create(b, "run darwin-zig-generator");
+    gen.addFileArg(opts.generator);
     gen.addArg("--facts");
     gen.addFileArg(facts);
     gen.addArg("--semantics");
