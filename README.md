@@ -49,7 +49,9 @@ exe.root_module.addImport("darwin", darwin.module("darwin"));
 
 Options: `frameworks`, `sdk` (default `xcrun --show-sdk-path`), `libclang`
 (default: from the Xcode toolchain), `clang-target` (default
-`arm64-apple-macos14.0`).
+`arm64-apple-macos14.0`), `extractor` and `generator` (prebuilt tools to run
+instead of building them) and `tool-target` (what the tools are built for,
+default the build machine).
 
 In this repo:
 
